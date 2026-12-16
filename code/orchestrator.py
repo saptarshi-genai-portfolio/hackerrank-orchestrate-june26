@@ -29,6 +29,7 @@ def review_claim(row, evidence_requirements, dataset_root=DATASET_ROOT, *, user_
     if user_history is None:
         user_history = {field: row.get(field) for field in _HISTORY_FIELDS}
 
+    # Step 5a: Single VLM call (structured JSON output)
     prompt = build_review_prompt(
         user_claim=record["user_claim"],
         claim_object=record["claim_object"],
