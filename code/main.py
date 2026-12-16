@@ -24,6 +24,29 @@ from code.record_processor import OUTPUT_COLUMNS
 DEBUG_DIR = Path("debug")
 
 
+def _load_vlm_cache(cache_path: Path) -> dict:
+    """Load cached VLM responses from a JSONL file keyed by user_id.
+
+    Expected row shape: {"user_id": ..., "vlm_response": ...}
+    """
+    if not cache_path.exists():
+        raise FileNotFoundError(f"Cached VLM responses not found: {cache_path}")
+
+    cache = {}
+    with cache_path.open("r", encoding="utf-8") as handle:
+        for line_no, line in enumerate(handle, start=1):
+            line = line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            if "user_id" not in row:
+                raise ValueError(
+                    f"Cache row missing 'user_id' at {cache_path}:{line_no}"
+                )
+            cache[row["user_id"]] = row.get("vlm_response")
+    return cache
+
+
 def main():
     parser = argparse.ArgumentParser(description="Run the claim review pipeline.")
     parser.add_argument(
@@ -36,11 +59,28 @@ def main():
         default="output.csv",
         help="Output CSV path to write (default: output.csv).",
     )
+    parser.add_argument(
+        "--cached",
+        action="store_true",
+        help=(
+            "Bypass VLM calls and load responses from "
+            "debug/{out_filename}__vlm_responses.jsonl instead."
+        ),
+    )
     args = parser.parse_args()
+
+    print(f"[init] Claims CSV: {args.claims}")
+    print(f"[init] Output CSV: {args.out}")
+    print(f"[init] Cached mode: {args.cached}")
 
     claims_data = pd.read_csv(args.claims)
     user_history_data = pd.read_csv(USER_HISTORY_CSV)
     evidence_requirements = pd.read_csv(EVIDENCE_REQUIREMENTS_CSV)
+    print(
+        f"[init] Loaded inputs: claims={len(claims_data)} "
+        f"user_history={len(user_history_data)} "
+        f"evidence_requirements={len(evidence_requirements)}"
+    )
 
     claims_joined = pd.merge(
         claims_data,
@@ -50,29 +90,71 @@ def main():
         validate="many_to_one",
     )
     records = claims_joined.to_dict(orient="records")
-
-    results = []
-
-    for record in records:
-        results.append(review_claim(record, evidence_requirements))
+    print(f"[init] Joined records: {len(records)}")
 
     out_path = Path(args.out)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with out_path.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=OUTPUT_COLUMNS)
-        writer.writeheader()
-        for result in results:
-            writer.writerow({column: result.get(column, "") for column in OUTPUT_COLUMNS})
+    vlm_cache = None
+    if args.cached:
+        cache_path = DEBUG_DIR / f"{out_path.stem}_vlm_responses.jsonl"
+        print(f"[cache] Loading cached VLM responses from {cache_path}")
+        vlm_cache = _load_vlm_cache(cache_path)
+        print(f"[cache] Loaded {len(vlm_cache)} cached VLM response(s)")
 
-    DEBUG_DIR.mkdir(parents=True, exist_ok=True)
-    sidecar_path = DEBUG_DIR / f"{out_path.stem}_vlm_responses.jsonl"
-    with sidecar_path.open("w", encoding="utf-8") as handle:
-        for result in results:
-            debug_row = {
-                "user_id": result.get("user_id"),
-                "vlm_response": result.get("vlm_response"),
-            }
-            handle.write(json.dumps(debug_row, ensure_ascii=False) + "\n")
+    results = []
+    total = len(records)
+    print(f"[process] Starting claim review for {total} record(s) (cached={args.cached})")
+
+    for idx, record in enumerate(records, start=1):
+        user_id = record.get("user_id")
+        claim_object = record.get("claim_object")
+        print(
+            f"[process] ({idx}/{total}) Reviewing user_id={user_id!r} "
+            f"claim_object={claim_object!r}"
+        )
+        result = review_claim(record, evidence_requirements, vlm_cache=vlm_cache)
+        results.append(result)
+        print(
+            f"[process] ({idx}/{total}) Done user_id={result.get('user_id')!r} "
+            f"valid_images={len(result.get('valid_images', []) or [])} "
+            f"evidence_standard_met={result.get('evidence_standard_met')!r}"
+        )
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    print(f"[csv] Writing {len(results)} row(s) to {out_path}")
+    with out_path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(
+            handle,
+            fieldnames=OUTPUT_COLUMNS,
+            quoting=csv.QUOTE_ALL,
+        )
+        writer.writeheader()
+        print(f"[csv] Wrote header ({len(OUTPUT_COLUMNS)} columns)")
+        for idx, result in enumerate(results, start=1):
+            row_out = {column: result.get(column, "") for column in OUTPUT_COLUMNS}
+            writer.writerow(row_out)
+            print(
+                f"[csv] ({idx}/{len(results)}) Wrote row for user_id={result.get('user_id')!r}"
+            )
+    print(f"[csv] Finished writing CSV: {out_path}")
+
+    if not args.cached:
+        DEBUG_DIR.mkdir(parents=True, exist_ok=True)
+        sidecar_path = DEBUG_DIR / f"{out_path.stem}_vlm_responses.jsonl"
+        print(f"[jsonl] Writing {len(results)} VLM response row(s) to {sidecar_path}")
+        with sidecar_path.open("w", encoding="utf-8") as handle:
+            for idx, result in enumerate(results, start=1):
+                debug_row = {
+                    "user_id": result.get("user_id"),
+                    "vlm_response": result.get("vlm_response"),
+                }
+                handle.write(json.dumps(debug_row, ensure_ascii=False) + "\n")
+                print(
+                    f"[jsonl] ({idx}/{len(results)}) Wrote VLM response for "
+                    f"user_id={result.get('user_id')!r}"
+                )
+        print(f"[jsonl] Finished writing JSONL: {sidecar_path}")
+    else:
+        print("[jsonl] Skipping JSONL sidecar write because --cached was passed")
 
 
 if __name__ == "__main__":
