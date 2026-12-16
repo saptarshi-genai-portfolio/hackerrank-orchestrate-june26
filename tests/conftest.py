@@ -44,3 +44,46 @@ def zero_byte_image(tmp_path):
     path = tmp_path / "empty.jpg"
     path.write_bytes(b"")
     return path
+
+
+@pytest.fixture
+def valid_images():
+    return [
+        {"image_id": "img_1", "data_url": "data:image/jpeg;base64,AAAA"},
+    ]
+
+
+@pytest.fixture
+def valid_images_two():
+    return [
+        {"image_id": "img_1", "data_url": "data:image/jpeg;base64,AAAA"},
+        {"image_id": "img_2", "data_url": "data:image/png;base64,BBBB"},
+    ]
+
+
+@pytest.fixture
+def applicable_requirements():
+    return [
+        {
+            "requirement_id": "REQ_GENERAL_OBJECT_PART",
+            "claim_object": "all",
+            "applies_to": "general claim review",
+            "minimum_image_evidence": "The claimed object and relevant part should be visible clearly enough.",
+        },
+        {
+            "requirement_id": "REQ_CAR_BODY_PANEL",
+            "claim_object": "car",
+            "applies_to": "dent or scratch",
+            "minimum_image_evidence": "The claimed car panel or bumper should be visible from an angle where damage can be assessed.",
+        },
+    ]
+
+
+@pytest.fixture
+def user_history():
+    return {
+        "past_claim_count": 3,
+        "rejected_claim": 1,
+        "last_90_days_claim_count": 2,
+        "history_flags": "none",
+    }
