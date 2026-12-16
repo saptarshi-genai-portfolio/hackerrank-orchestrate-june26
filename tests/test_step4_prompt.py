@@ -1,6 +1,6 @@
 import pytest
 
-from code.llm_review import (
+from code.prompt_builder import (
     ALLOWED_ISSUE_TYPES,
     ALLOWED_OBJECT_PARTS,
     ALLOWED_RISK_FLAGS,
