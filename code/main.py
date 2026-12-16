@@ -4,6 +4,7 @@ This is a thin loop: it joins inputs, calls review_claim() once per row, and
 writes output.csv plus a debug sidecar for VLM responses.
 """
 
+import pprint
 from pathlib import Path
 import csv
 import json
@@ -47,8 +48,6 @@ def main():
     with OUTPUT_CSV.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=OUTPUT_COLUMNS)
         writer.writeheader()
-        # TODO step 5b: VLM output is in record['vlm_response']; decision columns
-        # are not final yet.
         for result in results:
             writer.writerow({column: result.get(column, "") for column in OUTPUT_COLUMNS})
 

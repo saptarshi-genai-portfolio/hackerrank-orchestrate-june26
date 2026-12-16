@@ -168,3 +168,51 @@ def write_dotenv():
         return path
 
     return _write
+
+
+@pytest.fixture
+def observed_vlm_response():
+    """Deterministic response shaped like the tuned car/front-bumper result."""
+    return {
+        "per_image_observations": [
+            {
+                "image_id": "img_2",
+                "observations": "A scratch is visible on the front bumper.",
+                "quality_issues": [],
+            }
+        ],
+        "requirement_checks": [
+            {
+                "requirement_id": "REQ_GENERAL_OBJECT_PART",
+                "satisfied": True,
+                "image_ids": ["img_2"],
+                "reason": "Object and part are visible.",
+            },
+            {
+                "requirement_id": "REQ_GENERAL_MULTI_IMAGE",
+                "satisfied": True,
+                "image_ids": ["img_1", "img_2"],
+                "reason": "Multiple angles provided.",
+            },
+            {
+                "requirement_id": "REQ_CAR_BODY_PANEL",
+                "satisfied": True,
+                "image_ids": ["img_2"],
+                "reason": "Front bumper is clearly shown.",
+            },
+            {
+                "requirement_id": "REQ_REVIEW_TRUST",
+                "satisfied": True,
+                "image_ids": ["img_2"],
+                "reason": "No manipulation or injected text observed.",
+            },
+        ],
+        "text_instruction_present": False,
+        "claimed_issue_visible": True,
+        "visible_issue_type": "scratch",
+        "visible_object_part": "front_bumper",
+        "severity": "low",
+        "risk_flags": ["none"],
+        "supporting_image_ids": ["img_2"],
+        "justification": "Scratch visible on the front bumper in img_2.",
+    }

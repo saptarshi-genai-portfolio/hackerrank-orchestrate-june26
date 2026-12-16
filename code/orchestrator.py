@@ -1,5 +1,6 @@
 """Step 5 orchestration: compose steps 1-5 for one claim row."""
 
+from code.guardrails import apply_guardrails
 from code.prompt_builder import build_review_prompt
 from code.record_processor import DATASET_ROOT, process_record
 from code.vlm_client import call_vlm
@@ -42,5 +43,5 @@ def review_claim(row, evidence_requirements, dataset_root=DATASET_ROOT, *, user_
 
     record["vlm_response"] = call_vlm(prompt)
 
-    # TODO step 5b: guardrails map vlm_response into the final decision columns.
-    return record
+    # Step 5b: normalize the VLM response into the final 14 columns.
+    return apply_guardrails(record)
