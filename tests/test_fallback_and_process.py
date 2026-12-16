@@ -1,6 +1,6 @@
 import pandas as pd
 
-from code.main import OUTPUT_COLUMNS, fallback_output, process_record
+from code.record_processor import OUTPUT_COLUMNS, fallback_output, process_record
 
 
 def _base_row(**overrides):
