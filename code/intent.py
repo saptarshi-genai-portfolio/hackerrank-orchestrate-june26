@@ -91,7 +91,7 @@ _ISSUE_PATTERNS = (
 _NEGATIVE_BEFORE = re.compile(
     r"(?:\bnot\b|\bno\b|\bn't\b|\bnahi\b|\bnahin\b|\bnever\b|\bwithout\b|"
     r"\binstead of\b|\brather than\b|\bfirst checked\b)"
-    r"[\s,]*(?:\w+[\s,]+){0,4}$"
+    r"[^,.;:!?]{0,60}$"
 )
 _POSITIVE_NEAR = re.compile(r"\b(?:only|sirf|haan|actually|the actual|main claim)\b")
 _NEGATIVE_AFTER = re.compile(
@@ -147,7 +147,10 @@ def is_negated(text, start, end):
     # "No, only the screen" / "Nahi, sirf package" affirm rather than reject.
     if _POSITIVE_NEAR.search(before[-25:]) or _POSITIVE_NEAR.search(after[:30]):
         return False
-    return bool(_NEGATIVE_BEFORE.search(before) or _NEGATIVE_AFTER.search(after))
+    # Limit "not/no ..." scope to the same clause; a comma/semicolon usually
+    # starts a new (possibly positive) clause.
+    clause = before.rsplit(",", 1)[-1].rsplit(";", 1)[-1]
+    return bool(_NEGATIVE_BEFORE.search(clause) or _NEGATIVE_AFTER.search(after))
 
 
 def find_candidates(text, patterns):
@@ -201,7 +204,8 @@ def extract_intent(user_claim, claim_object):
         claimed_part = "unknown"
         claimed_issue = last_claimed_issue(turns)
 
-    if _NO_DAMAGE.search(" ".join(turns)):
+    # Only fall back to "none" when no concrete damage was claimed.
+    if claimed_issue == "unknown" and _NO_DAMAGE.search(" ".join(turns)):
         claimed_issue = "none"
 
     return {

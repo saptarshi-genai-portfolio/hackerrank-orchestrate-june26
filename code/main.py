@@ -6,13 +6,18 @@ validates the submitted images. No image-content inspection or LLM call yet.
 """
 
 from pathlib import Path
+import sys
+
+# Support both `python -m code.main` and `python code/main.py` from repo root.
+if __package__ in {None, ""}:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import pandas as pd
 
-from image_checks import load_and_validate_images
-from intent import extract_intent
-from paths import CLAIMS_CSV, EVIDENCE_REQUIREMENTS_CSV, USER_HISTORY_CSV
-from requirements_filter import filter_requirements
+from code.image_checks import load_and_validate_images
+from code.intent import extract_intent
+from code.paths import CLAIMS_CSV, EVIDENCE_REQUIREMENTS_CSV, USER_HISTORY_CSV
+from code.requirements_filter import filter_requirements
 
 
 DATASET_ROOT = Path("dataset")
