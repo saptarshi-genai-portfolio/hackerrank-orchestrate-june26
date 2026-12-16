@@ -4,8 +4,8 @@ This is a thin loop: it joins inputs, calls review_claim() once per row, and
 writes output.csv plus a debug sidecar for VLM responses.
 """
 
-import pprint
 from pathlib import Path
+import argparse
 import csv
 import json
 import sys
@@ -21,14 +21,24 @@ from code.paths import CLAIMS_CSV, EVIDENCE_REQUIREMENTS_CSV, USER_HISTORY_CSV
 from code.record_processor import OUTPUT_COLUMNS
 
 
-DATASET_ROOT = Path("dataset")
-OUTPUT_CSV = Path("output.csv")
 DEBUG_DIR = Path("debug")
-DEBUG_VLM_RESPONSES = DEBUG_DIR / "vlm_responses.jsonl"
 
 
 def main():
-    claims_data = pd.read_csv(CLAIMS_CSV)
+    parser = argparse.ArgumentParser(description="Run the claim review pipeline.")
+    parser.add_argument(
+        "--claims",
+        default=str(CLAIMS_CSV),
+        help="Input claims CSV path (default: dataset/claims.csv).",
+    )
+    parser.add_argument(
+        "--out",
+        default="output.csv",
+        help="Output CSV path to write (default: output.csv).",
+    )
+    args = parser.parse_args()
+
+    claims_data = pd.read_csv(args.claims)
     user_history_data = pd.read_csv(USER_HISTORY_CSV)
     evidence_requirements = pd.read_csv(EVIDENCE_REQUIREMENTS_CSV)
 
@@ -42,17 +52,20 @@ def main():
     records = claims_joined.to_dict(orient="records")
 
     results = []
+
     for record in records:
         results.append(review_claim(record, evidence_requirements))
 
-    with OUTPUT_CSV.open("w", newline="", encoding="utf-8") as handle:
+    out_path = Path(args.out)
+    with out_path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=OUTPUT_COLUMNS)
         writer.writeheader()
         for result in results:
             writer.writerow({column: result.get(column, "") for column in OUTPUT_COLUMNS})
 
     DEBUG_DIR.mkdir(parents=True, exist_ok=True)
-    with DEBUG_VLM_RESPONSES.open("w", encoding="utf-8") as handle:
+    sidecar_path = DEBUG_DIR / f"{out_path.stem}_vlm_responses.jsonl"
+    with sidecar_path.open("w", encoding="utf-8") as handle:
         for result in results:
             debug_row = {
                 "user_id": result.get("user_id"),
