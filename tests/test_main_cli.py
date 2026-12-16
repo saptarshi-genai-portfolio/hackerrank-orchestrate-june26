@@ -158,3 +158,31 @@ class TestMainCli:
         assert sidecar.exists()
         payload = json.loads(sidecar.read_text(encoding="utf-8").strip())
         assert payload["user_id"] == "u1"
+
+    def test_nested_out_path_creates_parent(self, monkeypatch, tmp_path):
+        import code.main as main_module
+
+        claims, history, requirements = _write_inputs(tmp_path)
+        out_path = tmp_path / "nested" / "dir" / "out.csv"
+
+        def fake_review_claim(record, evidence_requirements):
+            return _stub_result(record)
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(main_module, "USER_HISTORY_CSV", history)
+        monkeypatch.setattr(main_module, "EVIDENCE_REQUIREMENTS_CSV", requirements)
+        monkeypatch.setattr(main_module, "review_claim", fake_review_claim)
+        monkeypatch.setattr(
+            sys, "argv", ["main.py", "--claims", str(claims), "--out", str(out_path)]
+        )
+
+        main_module.main()
+
+        assert out_path.exists()
+        with out_path.open(newline="", encoding="utf-8") as handle:
+            rows = list(csv.DictReader(handle))
+        assert len(rows) == 1
+        assert list(rows[0].keys()) == list(OUTPUT_COLUMNS)
+
+        sidecar = tmp_path / "debug" / "out_vlm_responses.jsonl"
+        assert sidecar.exists()
