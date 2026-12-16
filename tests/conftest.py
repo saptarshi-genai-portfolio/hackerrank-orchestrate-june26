@@ -1,8 +1,11 @@
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from PIL import Image
+
+from code import vlm_client
 
 # Allow `from code...` imports when running pytest from the repo root.
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -87,3 +90,81 @@ def user_history():
         "last_90_days_claim_count": 2,
         "history_flags": "none",
     }
+
+
+# --- Step 5 fixtures (additive; keep the existing 129 tests green) -----------
+
+
+@pytest.fixture(autouse=True)
+def step5_request_interval(monkeypatch):
+    """No test sleeps, and module-level rate-limit state never leaks."""
+    monkeypatch.setenv("LLM_REQUEST_INTERVAL", "0")
+    vlm_client._last_call_time = None
+    yield
+    vlm_client._last_call_time = None
+
+
+@pytest.fixture(autouse=True)
+def dotenv_calls(monkeypatch):
+    """Never open the real .env; record the two load attempts instead."""
+    calls = []
+
+    def fake_load_dotenv(dotenv_path=None, **kwargs):
+        calls.append(dotenv_path)
+        return False
+
+    monkeypatch.setattr(vlm_client, "load_dotenv", fake_load_dotenv)
+    return calls
+
+
+@pytest.fixture
+def sleep_recorder(monkeypatch):
+    calls = []
+    monkeypatch.setattr(vlm_client, "_sleep", lambda seconds: calls.append(seconds))
+    return calls
+
+
+@pytest.fixture
+def fake_clock(monkeypatch):
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(vlm_client, "_now", lambda: clock["now"])
+    return clock
+
+
+@pytest.fixture
+def genai_stub(monkeypatch):
+    state = {
+        "calls": [],
+        "client_kwargs": {},
+        "response": SimpleNamespace(parsed={"ok": True}, text=None),
+    }
+
+    class FakeModels:
+        def generate_content(self, **kwargs):
+            state["calls"].append(kwargs)
+            response = state["response"]
+            if isinstance(response, Exception):
+                raise response
+            return response
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            state["client_kwargs"] = kwargs
+            self.models = FakeModels()
+
+    monkeypatch.setattr(vlm_client.genai, "Client", FakeClient)
+    return state
+
+
+@pytest.fixture
+def write_dotenv():
+    def _write(path, **values):
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "\n".join(f"{key}={value}" for key, value in values.items()) + "\n",
+            encoding="utf-8",
+        )
+        return path
+
+    return _write

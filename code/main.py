@@ -1,11 +1,12 @@
 """Claim review pipeline entry point (orchestrates implemented steps).
 
-Step 1 extracts what the *user says* is wrong. Step 2 selects the minimum
-image-evidence requirements that apply to that claim. Step 3 loads and
-validates the submitted images. No image-content inspection or LLM call yet.
+This is a thin loop: it joins inputs, calls review_claim() once per row, and
+writes output.csv plus a debug sidecar for VLM responses.
 """
 
 from pathlib import Path
+import csv
+import json
 import sys
 
 # Support both `python -m code.main` and `python code/main.py` from repo root.
@@ -14,13 +15,15 @@ if __package__ in {None, ""}:
 
 import pandas as pd
 
+from code.orchestrator import review_claim
 from code.paths import CLAIMS_CSV, EVIDENCE_REQUIREMENTS_CSV, USER_HISTORY_CSV
-from code.record_processor import (
-    DATASET_ROOT,
-    OUTPUT_COLUMNS,
-    fallback_output,
-    process_record,
-)
+from code.record_processor import OUTPUT_COLUMNS
+
+
+DATASET_ROOT = Path("dataset")
+OUTPUT_CSV = Path("output.csv")
+DEBUG_DIR = Path("debug")
+DEBUG_VLM_RESPONSES = DEBUG_DIR / "vlm_responses.jsonl"
 
 
 def main():
@@ -37,24 +40,26 @@ def main():
     )
     records = claims_joined.to_dict(orient="records")
 
+    results = []
     for record in records:
-        result = process_record(record, evidence_requirements, DATASET_ROOT)
-        requirement_ids = "; ".join(
-            item["requirement_id"] for item in result.get("applicable_requirements", [])
-        )
-        if "valid_images" in result:
-            image_ids = "; ".join(image["image_id"] for image in result["valid_images"])
-            invalid_count = len(result.get("invalid_image_paths", []))
-            print(
-                f"{result['user_id']}: "
-                f"{result.get('claimed_issue_type')}/{result.get('claimed_object_part')} "
-                f"valid=[{image_ids}] invalid={invalid_count} reqs=[{requirement_ids}]"
-            )
-        else:
-            print(
-                f"{result['user_id']}: fallback "
-                f"status={result['claim_status']} valid_image={result['valid_image']}"
-            )
+        results.append(review_claim(record, evidence_requirements))
+
+    with OUTPUT_CSV.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=OUTPUT_COLUMNS)
+        writer.writeheader()
+        # TODO step 5b: VLM output is in record['vlm_response']; decision columns
+        # are not final yet.
+        for result in results:
+            writer.writerow({column: result.get(column, "") for column in OUTPUT_COLUMNS})
+
+    DEBUG_DIR.mkdir(parents=True, exist_ok=True)
+    with DEBUG_VLM_RESPONSES.open("w", encoding="utf-8") as handle:
+        for result in results:
+            debug_row = {
+                "user_id": result.get("user_id"),
+                "vlm_response": result.get("vlm_response"),
+            }
+            handle.write(json.dumps(debug_row, ensure_ascii=False) + "\n")
 
 
 if __name__ == "__main__":

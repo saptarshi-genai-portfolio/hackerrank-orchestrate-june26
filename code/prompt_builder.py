@@ -83,6 +83,63 @@ ALLOWED_OBJECT_PARTS = {
     ),
 }
 
+# Structured-output schema for Gemini. Field names must stay in sync with the
+# inline JSON example in SYSTEM_PROMPT (enforced by a test).
+RESPONSE_JSON_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "per_image_observations": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "image_id": {"type": "STRING"},
+                    "observations": {"type": "STRING"},
+                    "quality_issues": {"type": "ARRAY", "items": {"type": "STRING"}},
+                },
+                "required": ["image_id", "observations", "quality_issues"],
+                "additionalProperties": False,
+            },
+        },
+        "requirement_checks": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "requirement_id": {"type": "STRING"},
+                    "satisfied": {"type": "BOOLEAN"},
+                    "image_ids": {"type": "ARRAY", "items": {"type": "STRING"}},
+                    "reason": {"type": "STRING"},
+                },
+                "required": ["requirement_id", "satisfied", "image_ids", "reason"],
+                "additionalProperties": False,
+            },
+        },
+        "text_instruction_present": {"type": "BOOLEAN"},
+        "claimed_issue_visible": {"type": "BOOLEAN"},
+        "visible_issue_type": {"type": "STRING"},
+        "visible_object_part": {"type": "STRING"},
+        "severity": {"type": "STRING"},
+        "risk_flags": {"type": "ARRAY", "items": {"type": "STRING"}},
+        "supporting_image_ids": {"type": "ARRAY", "items": {"type": "STRING"}},
+        "justification": {"type": "STRING"},
+    },
+    "required": [
+        "per_image_observations",
+        "requirement_checks",
+        "text_instruction_present",
+        "claimed_issue_visible",
+        "visible_issue_type",
+        "visible_object_part",
+        "severity",
+        "risk_flags",
+        "supporting_image_ids",
+        "justification",
+    ],
+    "additionalProperties": False,
+}
+
+
 SYSTEM_PROMPT = f"""You are a strict, evidence-grounded damage-claim reviewer.
 
 Source of truth:
