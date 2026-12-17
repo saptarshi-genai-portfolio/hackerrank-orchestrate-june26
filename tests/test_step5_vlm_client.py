@@ -8,8 +8,8 @@ from dotenv.main import load_dotenv as real_load_dotenv
 from google.genai import types
 
 from code import vlm_client
-from code.prompt_builder import RESPONSE_JSON_SCHEMA, SYSTEM_PROMPT
-from code.vlm_client import call_vlm
+from code.prompt_builder import RESPONSE_JSON_SCHEMA, SYSTEM_PROMPT, build_response_schema
+from code.vlm_client import VLMEmptyResponse, VLMInvalidJSON, call_vlm, get_last_usage
 
 
 def _prompt():
@@ -82,14 +82,44 @@ class TestRateLimiter:
 class TestCallVlmMapping:
     def test_system_instruction_and_schema_config(self, monkeypatch, genai_stub):
         monkeypatch.setenv("GEMINI_MODEL", "test-model")
-        call_vlm(_prompt())
+        monkeypatch.delenv("GEMINI_THINKING_BUDGET", raising=False)
+        schema = build_response_schema("car")
+        call_vlm(dict(_prompt(), response_schema=schema))
 
         kwargs = genai_stub["calls"][0]
         assert kwargs["model"] == "test-model"
         config = kwargs["config"]
         assert config.system_instruction == "system instructions"
         assert config.response_mime_type == "application/json"
+        assert config.response_json_schema is schema
+        assert config.temperature == 0
+        assert config.candidate_count == 1
+        assert config.max_output_tokens == 2048
+        assert getattr(config, "thinking_config", None) is None
+
+    def test_fallback_to_default_schema_when_key_absent(self, genai_stub):
+        call_vlm(_prompt())
+        config = genai_stub["calls"][0]["config"]
         assert config.response_json_schema is RESPONSE_JSON_SCHEMA
+
+    def test_max_output_tokens_from_env(self, monkeypatch, genai_stub):
+        monkeypatch.setenv("LLM_MAX_OUTPUT_TOKENS", "128")
+        call_vlm(_prompt())
+        assert genai_stub["calls"][0]["config"].max_output_tokens == 128
+
+    def test_thinking_config_uses_env_for_supported_model(self, monkeypatch, genai_stub):
+        monkeypatch.setenv("GEMINI_MODEL", "gemini-2.5-flash")
+        monkeypatch.setenv("GEMINI_THINKING_BUDGET", "256")
+        call_vlm(_prompt())
+        config = genai_stub["calls"][0]["config"]
+        assert config.thinking_config is not None
+        assert config.thinking_config.thinking_budget == 256
+
+    def test_thinking_config_ignored_for_unsupported_model(self, monkeypatch, genai_stub):
+        monkeypatch.setenv("GEMINI_MODEL", "test-model")
+        monkeypatch.setenv("GEMINI_THINKING_BUDGET", "256")
+        call_vlm(_prompt())
+        assert getattr(genai_stub["calls"][0]["config"], "thinking_config", None) is None
 
     def test_default_model(self, monkeypatch, genai_stub):
         monkeypatch.delenv("GEMINI_MODEL", raising=False)
@@ -146,6 +176,36 @@ class TestCallVlmMapping:
         assert dotenv_calls == [None, vlm_client._MODULE_ENV_PATH]
 
 
+class TestTokenUsage:
+    def test_last_usage_captured_from_response(self, monkeypatch, genai_stub):
+        monkeypatch.setattr(vlm_client, "last_usage", None)
+        genai_stub["response"] = SimpleNamespace(
+            parsed={"ok": True},
+            text=None,
+            usage_metadata=SimpleNamespace(
+                prompt_token_count=10,
+                candidates_token_count=5,
+                total_token_count=15,
+            ),
+        )
+        call_vlm(_prompt())
+
+        expected = {
+            "prompt_token_count": 10,
+            "candidates_token_count": 5,
+            "total_token_count": 15,
+        }
+        assert vlm_client.last_usage == expected
+        assert get_last_usage() == expected
+        assert get_last_usage() is not vlm_client.last_usage
+
+    def test_last_usage_reset_without_metadata(self, monkeypatch, genai_stub):
+        monkeypatch.setattr(vlm_client, "last_usage", {"stale": 1})
+        call_vlm(_prompt())
+        assert vlm_client.last_usage is None
+        assert get_last_usage() is None
+
+
 class TestResponseParsing:
     def test_parsed_response_preferred(self, genai_stub):
         expected = {"ok": "parsed"}
@@ -160,13 +220,15 @@ class TestResponseParsing:
 
     def test_empty_response_raises(self, genai_stub):
         genai_stub["response"] = SimpleNamespace(parsed=None, text="")
-        with pytest.raises(ValueError):
+        with pytest.raises(VLMEmptyResponse):
             call_vlm(_prompt())
+        assert issubclass(VLMEmptyResponse, ValueError)
 
     def test_invalid_json_raises(self, genai_stub):
         genai_stub["response"] = SimpleNamespace(parsed=None, text="{not json}")
-        with pytest.raises(ValueError):
+        with pytest.raises(VLMInvalidJSON):
             call_vlm(_prompt())
+        assert issubclass(VLMInvalidJSON, ValueError)
 
     def test_non_dict_result_raises(self, genai_stub):
         genai_stub["response"] = SimpleNamespace(parsed=["not", "a", "dict"], text=None)

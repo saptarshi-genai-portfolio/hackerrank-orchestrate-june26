@@ -5,12 +5,16 @@ from code.prompt_builder import (
     ALLOWED_OBJECT_PARTS,
     ALLOWED_RISK_FLAGS,
     ALLOWED_SEVERITIES,
+    QUALITY_ISSUE_FLAGS,
+    RESPONSE_FIELD_ORDER,
+    RESPONSE_JSON_SCHEMA,
     SYSTEM_PROMPT,
     _allowed_parts_block,
     _history_block,
     _image_to_data_url,
     _image_url_for_block,
     _requirements_block,
+    build_response_schema,
     build_review_prompt,
 )
 
@@ -193,13 +197,82 @@ class TestConstants:
             assert "unknown" in ALLOWED_OBJECT_PARTS[obj]
 
 
+def _schema_nodes(node):
+    """Yield every schema node, including nested properties and array items."""
+    yield node
+    for child in node.get("properties", {}).values():
+        yield from _schema_nodes(child)
+    items = node.get("items")
+    if isinstance(items, dict):
+        yield from _schema_nodes(items)
+
+
+class TestResponseSchema:
+    def test_every_schema_node_has_a_description(self):
+        for node in _schema_nodes(RESPONSE_JSON_SCHEMA):
+            if "type" in node:
+                description = node.get("description")
+                assert isinstance(description, str) and description.strip()
+
+    def test_types_are_lowercase_json_schema_types(self):
+        allowed = {"object", "array", "string", "boolean"}
+        for node in _schema_nodes(RESPONSE_JSON_SCHEMA):
+            if "type" in node:
+                assert node["type"] in allowed
+
+    def test_enums_match_allowed_constants(self):
+        props = RESPONSE_JSON_SCHEMA["properties"]
+        quality_items = props["per_image_observations"]["items"]["properties"]["quality_issues"]["items"]
+        assert tuple(props["visible_issue_type"]["enum"]) == ALLOWED_ISSUE_TYPES
+        assert tuple(props["severity"]["enum"]) == ALLOWED_SEVERITIES
+        assert tuple(props["risk_flags"]["items"]["enum"]) == ALLOWED_RISK_FLAGS
+        assert tuple(quality_items["enum"]) == QUALITY_ISSUE_FLAGS
+
+    def test_property_order_matches_reasoning_order(self):
+        assert list(RESPONSE_JSON_SCHEMA["properties"]) == list(RESPONSE_FIELD_ORDER)
+        assert RESPONSE_JSON_SCHEMA["required"] == list(RESPONSE_FIELD_ORDER)
+        assert RESPONSE_JSON_SCHEMA["additionalProperties"] is False
+        assert "propertyOrdering" not in RESPONSE_JSON_SCHEMA
+
+    @pytest.mark.parametrize("claim_object", ["car", "laptop", "package"])
+    def test_object_part_enum_is_object_specific(self, claim_object):
+        props = build_response_schema(claim_object)["properties"]
+        assert props["visible_object_part"]["enum"] == list(
+            ALLOWED_OBJECT_PARTS[claim_object]
+        )
+
+    def test_unexpected_object_falls_back_to_unknown_part(self):
+        props = build_response_schema("rocket")["properties"]
+        assert props["visible_object_part"]["enum"] == ["unknown"]
+
+    def test_default_schema_uses_union_of_all_parts(self):
+        props = RESPONSE_JSON_SCHEMA["properties"]
+        expected = list(dict.fromkeys(
+            part for parts in ALLOWED_OBJECT_PARTS.values() for part in parts
+        ))
+        assert props["visible_object_part"]["enum"] == expected
+
+
 class TestBuildReviewPrompt:
     def test_return_shape(self, valid_images, applicable_requirements, user_history):
         result = _build(valid_images, applicable_requirements, user_history)
-        assert set(result.keys()) == {"system_prompt", "user_content"}
+        assert set(result.keys()) == {"system_prompt", "user_content", "response_schema"}
         assert result["system_prompt"] == SYSTEM_PROMPT
+        assert result["response_schema"] == build_response_schema("car")
         assert isinstance(result["user_content"], list)
         assert all(block.get("type") in {"text", "image_url"} for block in result["user_content"])
+
+    @pytest.mark.parametrize("claim_object", ["car", "laptop", "package", "rocket"])
+    def test_response_schema_matches_claim_object(
+        self, valid_images, applicable_requirements, user_history, claim_object
+    ):
+        result = _build(
+            valid_images,
+            applicable_requirements,
+            user_history,
+            claim_object=claim_object,
+        )
+        assert result["response_schema"] == build_response_schema(claim_object)
 
     def test_deterministic(self, valid_images, applicable_requirements, user_history):
         first = _build(valid_images, applicable_requirements, user_history)

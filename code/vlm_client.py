@@ -1,8 +1,9 @@
 """Step 5a: one Gemini VLM call with structured JSON output.
 
 This module owns the API boundary: dotenv loading, request spacing, content
-conversion, and response parsing. It does not build prompts and never reads a
-claim record. No retries and no concurrency support yet.
+conversion, generation config, token-usage capture, and response parsing. It
+does not build prompts and never reads a claim record. SDK errors propagate so
+a separate runner can add retries; there are no retries and no concurrency here.
 """
 
 from __future__ import annotations
@@ -17,8 +18,6 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 
-from code.prompt_builder import RESPONSE_JSON_SCHEMA
-
 
 # Monkeypatchable seam for the shipped code/.env location.
 _MODULE_ENV_PATH = Path(__file__).resolve().parent / ".env"
@@ -28,6 +27,27 @@ _MODULE_ENV_PATH = Path(__file__).resolve().parent / ".env"
 _last_call_time = None
 _now = time.monotonic
 _sleep = time.sleep
+
+# Token usage from the most recent call, for the evaluation report.
+last_usage: dict | None = None
+
+# Model families with a configurable thinking budget.
+_THINKING_MODEL_MARKERS = ("gemini-2.5", "gemini-3")
+
+_DEFAULT_MAX_OUTPUT_TOKENS = 2048
+
+
+class VLMEmptyResponse(ValueError):
+    """Gemini returned no usable response payload."""
+
+
+class VLMInvalidJSON(ValueError):
+    """Gemini's text response could not be decoded as JSON."""
+
+
+def get_last_usage() -> dict | None:
+    """Return a copy of the most recent token usage, or None if unavailable."""
+    return dict(last_usage) if last_usage is not None else None
 
 
 def _load_env() -> None:
@@ -94,23 +114,87 @@ def _wait_for_interval(interval: float) -> None:
     _last_call_time = _now()
 
 
+def _max_output_tokens() -> int:
+    """Read LLM_MAX_OUTPUT_TOKENS at call time; default 2048."""
+    raw = os.getenv("LLM_MAX_OUTPUT_TOKENS", str(_DEFAULT_MAX_OUTPUT_TOKENS))
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return _DEFAULT_MAX_OUTPUT_TOKENS
+    return value if value > 0 else _DEFAULT_MAX_OUTPUT_TOKENS
+
+
+def _supports_thinking(model: str) -> bool:
+    """Whether the selected model family exposes a thinking budget."""
+    name = str(model).strip().lower()
+    return any(marker in name for marker in _THINKING_MODEL_MARKERS)
+
+
+def _thinking_config(model: str) -> types.ThinkingConfig | None:
+    """Build a thinking config only when the model supports it and env is set."""
+    raw = os.getenv("GEMINI_THINKING_BUDGET")
+    if not raw or not _supports_thinking(model):
+        return None
+    try:
+        budget = int(raw)
+    except (TypeError, ValueError):
+        return None
+    if budget < 0:
+        return None
+    return types.ThinkingConfig(thinking_budget=budget)
+
+
 def call_vlm(prompt: dict) -> dict:
-    """Send ``prompt`` to Gemini once and return the parsed JSON object."""
+    """Send ``prompt`` to Gemini once and return the parsed JSON object.
+
+    Uses the schema carried by the prompt, falling back to the module default
+    for older callers. Captures token usage in ``last_usage``; does not retry.
+    """
+    global last_usage
+    last_usage = None
+
     _load_env()
     _wait_for_interval(_request_interval())
 
+    response_schema = prompt.get("response_schema")
+    if response_schema is None:
+        # Lazy import keeps this module free of claim/prompt dependencies at
+        # import time and preserves the default for existing callers.
+        from code.prompt_builder import RESPONSE_JSON_SCHEMA
+
+        response_schema = RESPONSE_JSON_SCHEMA
+
     client = genai.Client()
     model = os.getenv("GEMINI_MODEL") or "gemini-3.5-flash-lite"
-    config = types.GenerateContentConfig(
-        system_instruction=prompt["system_prompt"],
-        response_mime_type="application/json",
-        response_json_schema=RESPONSE_JSON_SCHEMA,
-    )
+    config_kwargs = {
+        "system_instruction": prompt["system_prompt"],
+        "response_mime_type": "application/json",
+        "response_json_schema": response_schema,
+        "temperature": 0,
+        "candidate_count": 1,
+        "max_output_tokens": _max_output_tokens(),
+    }
+    thinking_config = _thinking_config(model)
+    if thinking_config is not None:
+        config_kwargs["thinking_config"] = thinking_config
+    config = types.GenerateContentConfig(**config_kwargs)
+
     response = client.models.generate_content(
         model=model,
         contents=_to_parts(prompt["user_content"]),
         config=config,
     )
+
+    usage = getattr(response, "usage_metadata", None)
+    if usage is not None:
+        last_usage = {
+            key: getattr(usage, key, None)
+            for key in (
+                "prompt_token_count",
+                "candidates_token_count",
+                "total_token_count",
+            )
+        }
 
     parsed = getattr(response, "parsed", None)
     if parsed is not None:
@@ -118,11 +202,11 @@ def call_vlm(prompt: dict) -> dict:
     else:
         text = getattr(response, "text", None)
         if not text:
-            raise ValueError("Gemini returned an empty response.")
+            raise VLMEmptyResponse("Gemini returned an empty response.")
         try:
             result = json.loads(text)
         except (TypeError, ValueError):
-            raise ValueError("Gemini returned invalid JSON.") from None
+            raise VLMInvalidJSON("Gemini returned invalid JSON.") from None
 
     if not isinstance(result, dict):
         raise ValueError("Gemini response JSON must be an object.")
