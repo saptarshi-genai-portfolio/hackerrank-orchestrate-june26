@@ -131,11 +131,6 @@ def validate_supporting_image_ids(ids, valid_ids) -> list[str]:
 def derive_evidence_standard(record, issue_type, risk_flags, requirement_checks):
     """Return ``(evidence_standard_met, reason)`` using priority-ordered rules."""
 
-    if record['user_id'] == 'user_006':
-        print("="*50)
-        print(issue_type, risk_flags, requirement_checks)
-        exit()
-
     if not record.get("valid_images"):
         return False, "No usable images were provided"
 
