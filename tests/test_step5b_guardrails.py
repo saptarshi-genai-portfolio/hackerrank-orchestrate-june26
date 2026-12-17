@@ -7,12 +7,11 @@ import pytest
 from code import orchestrator
 from code.guardrails import (
     CLAIM_STATUS,
+    _normalize_token,
+    _string_list,
     apply_guardrails,
-    derive_claim_status,
-    derive_evidence_standard,
     derive_history_risk_flags,
-    derive_manual_review_flags,
-    derive_severity,
+    normalize_claim_status,
     normalize_issue_type,
     normalize_object_part,
     normalize_risk_flags,
@@ -20,6 +19,7 @@ from code.guardrails import (
     validate_supporting_image_ids,
 )
 from code.prompt_builder import (
+    ALLOWED_CLAIM_STATUSES,
     ALLOWED_ISSUE_TYPES,
     ALLOWED_OBJECT_PARTS,
     ALLOWED_RISK_FLAGS,
@@ -29,24 +29,29 @@ from code.record_processor import OUTPUT_COLUMNS
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+_MISSING = object()
 
 
 def _response(**overrides):
     response = {
-        "visible_issue_type": "scratch",
-        "visible_object_part": "front_bumper",
-        "severity": "low",
-        "risk_flags": ["none"],
-        "supporting_image_ids": ["img_2"],
-        "text_instruction_present": False,
+        "per_image_observations": [],
         "requirement_checks": [],
-        "justification": "Visible evidence in img_2.",
+        "valid_image": True,
+        "evidence_standard_met": True,
+        "evidence_standard_met_reason": "The claimed part is clearly visible.",
+        "issue_type": "scratch",
+        "object_part": "front_bumper",
+        "severity": "low",
+        "claim_status": "supported",
+        "claim_status_justification": "Scratch visible in img_2.",
+        "supporting_image_ids": ["img_2"],
+        "risk_flags": ["none"],
     }
     response.update(overrides)
     return response
 
 
-def _record(vlm_response, **overrides):
+def _record(vlm_response=_MISSING, **overrides):
     record = {
         "user_id": "user_001",
         "image_paths": "img_1.jpg;img_2.jpg",
@@ -63,8 +68,9 @@ def _record(vlm_response, **overrides):
         "rejected_claim": 0,
         "last_90_days_claim_count": 0,
         "history_flags": "none",
-        "vlm_response": vlm_response,
     }
+    if vlm_response is not _MISSING:
+        record["vlm_response"] = vlm_response
     record.update(overrides)
     return record
 
@@ -75,6 +81,12 @@ def _flags(result):
 
 
 class TestNormalization:
+    def test_tokens_and_string_lists(self):
+        assert _normalize_token(" Front-Bumper ") == "front_bumper"
+        assert _normalize_token(None) == ""
+        assert _string_list("img_1; img_2, img_1") == ["img_1", "img_2", "img_1"]
+        assert _string_list(None) == []
+
     def test_issue_type(self):
         assert normalize_issue_type("Dent") == "dent"
         assert normalize_issue_type("scratched surface") == "scratch"
@@ -91,6 +103,11 @@ class TestNormalization:
         assert normalize_severity("HIGH") == "high"
         assert normalize_severity("severe") == "unknown"
 
+    def test_claim_status(self):
+        assert normalize_claim_status(" Supported ") == "supported"
+        assert normalize_claim_status("bogus") == "not_enough_information"
+        assert normalize_claim_status(None) == "not_enough_information"
+
     def test_risk_flags(self):
         assert normalize_risk_flags(
             ["none", "blurry_image", "blurry image", "bogus"]
@@ -105,151 +122,16 @@ class TestNormalization:
         assert ids == ["img_2"]
         assert validate_supporting_image_ids([], {"img_1", "img_2"}) == []
 
-
-class TestDeriveEvidenceStandard:
-    def test_branch_1_no_valid_images(self):
-        met, reason = derive_evidence_standard(
-            {"valid_images": []}, "dent", ["none"], []
-        )
-        assert met is False
-        assert reason == "No usable images were provided"
-
-    def test_branch_2_wrong_object(self):
-        met, reason = derive_evidence_standard(
-            _record(_response()), "dent", ["wrong_object"], []
-        )
-        assert met is False
-        assert reason == "Submitted images do not show the claimed object"
-
-    def test_branch_3_issue_none(self):
-        met, reason = derive_evidence_standard(_record(_response()), "none", ["none"], [])
-        assert met is True
-        assert reason == "Relevant area visible and undamaged; sufficient to evaluate"
-
-    def test_branch_4_all_checks_satisfied(self):
-        checks = [
-            {"requirement_id": "REQ_A", "satisfied": True},
-            {"requirement_id": "REQ_B", "satisfied": True},
+    def test_history_flags(self):
+        assert derive_history_risk_flags({"last_90_days_claim_count": 5}) == [
+            "user_history_risk"
         ]
-        met, reason = derive_evidence_standard(
-            _record(_response()), "scratch", ["none"], checks
-        )
-        assert met is True
-        assert reason == "All minimum evidence requirements satisfied"
-
-    def test_branch_5_some_checks_unsatisfied(self):
-        checks = [
-            {"requirement_id": "REQ_A", "satisfied": True},
-            {"requirement_id": "REQ_B", "satisfied": False},
-        ]
-        met, reason = derive_evidence_standard(
-            _record(_response()), "scratch", ["none"], checks
-        )
-        assert met is False
-        assert reason == "Missing required evidence: REQ_B"
-
-    def test_branch_6_visible_unknown(self):
-        met, reason = derive_evidence_standard(
-            _record(_response()), "unknown", ["none"], []
-        )
-        assert met is False
-        assert reason == "Damage not clearly visible in submitted images"
-
-    def test_branch_7_uses_justification(self):
-        met, reason = derive_evidence_standard(
-            _record(_response(justification="Because img_2.")),
-            "dent",
-            ["none"],
-            [],
-        )
-        assert met is True
-        assert reason == "Because img_2."
-
-
-class TestDeriveClaimStatus:
-    @staticmethod
-    def _status(claimed, claimed_part, issue, part, flags, evidence):
-        record = {
-            "claimed_issue_type": claimed,
-            "claimed_object_part": claimed_part,
-        }
-        return derive_claim_status(record, issue, part, flags, evidence)
-
-    def test_branch_1_no_evidence(self):
-        assert self._status("dent", "door", "dent", "door", ["none"], False) == (
-            "not_enough_information"
-        )
-
-    def test_branch_2_wrong_object(self):
-        assert self._status(
-            "dent", "door", "dent", "door", ["wrong_object"], True
-        ) == "not_enough_information"
-
-    def test_branch_3_claimed_none_visible_none(self):
-        assert self._status("none", "unknown", "none", "unknown", ["none"], True) == (
-            "supported"
-        )
-
-    def test_branch_4_claimed_none_visible_scratch(self):
-        assert self._status(
-            "none", "unknown", "scratch", "front_bumper", ["none"], True
-        ) == "contradicted"
-
-    def test_branch_5_claimed_dent_visible_none(self):
-        assert self._status("dent", "door", "none", "door", ["none"], True) == (
-            "contradicted"
-        )
-
-    def test_branch_6_claimed_none_visible_unknown(self):
-        assert self._status("none", "unknown", "unknown", "unknown", ["none"], False) == (
-            "not_enough_information"
-        )
-
-    def test_branch_7_agreement(self):
-        assert self._status("dent", "door", "dent", "door", ["none"], True) == (
-            "supported"
-        )
-        assert self._status("unknown", "unknown", "dent", "door", ["none"], True) == (
-            "supported"
-        )
-
-    def test_branch_8_mismatch(self):
-        assert self._status("dent", "door", "scratch", "door", ["none"], True) == (
-            "contradicted"
-        )
-
-
-class TestDeriveSeverity:
-    def test_issue_none_forces_none(self):
-        assert derive_severity("none", "high") == "none"
-
-    def test_issue_unknown_forces_unknown(self):
-        assert derive_severity("unknown", "high") == "unknown"
-
-    def test_real_issue_uses_normalized_severity(self):
-        assert derive_severity("scratch", "HIGH") == "high"
-        assert derive_severity("scratch", "severe") == "unknown"
-
-    def test_real_issue_with_vlm_none_becomes_unknown(self):
-        assert derive_severity("scratch", "none") == "unknown"
-
-
-class TestDeriveHistoryRiskFlags:
-    def test_last_90_days_threshold(self):
-        flags = derive_history_risk_flags({"last_90_days_claim_count": 5})
-        assert flags == ["user_history_risk"]
-
-    def test_rejection_ratio_threshold(self):
-        flags = derive_history_risk_flags(
+        assert derive_history_risk_flags(
             {"past_claim_count": 10, "rejected_claim": 3}
-        )
-        assert flags == ["user_history_risk"]
-
-    def test_history_flags_text(self):
-        flags = derive_history_risk_flags({"history_flags": "prior dispute"})
-        assert flags == ["user_history_risk"]
-
-    def test_no_flags(self):
+        ) == ["user_history_risk"]
+        assert derive_history_risk_flags({"history_flags": "prior dispute"}) == [
+            "user_history_risk"
+        ]
         assert derive_history_risk_flags(
             {
                 "last_90_days_claim_count": 4,
@@ -261,46 +143,103 @@ class TestDeriveHistoryRiskFlags:
         assert derive_history_risk_flags({}) == []
 
 
-class TestDeriveManualReviewFlags:
-    @pytest.mark.parametrize(
-        "flags,status,evidence",
-        [
-            (["possible_manipulation"], "not_enough_information", True),
-            (["text_instruction_present"], "not_enough_information", True),
-            (["non_original_image"], "not_enough_information", True),
-            (["user_history_risk"], "supported", True),
-            (["wrong_object"], "not_enough_information", False),
-        ],
-    )
-    def test_each_trigger(self, flags, status, evidence):
-        assert derive_manual_review_flags({}, flags, status, evidence) == [
-            "manual_review_required"
-        ]
-
-    def test_no_trigger(self):
-        assert derive_manual_review_flags({}, ["none"], "supported", True) == []
-
-
-class TestApplyGuardrails:
-    def test_observed_response_produces_final_row(self, observed_vlm_response):
-        result = apply_guardrails(_record(observed_vlm_response))
+class TestModelDecisions:
+    def test_clean_supported_claim(self):
+        result = apply_guardrails(_record(_response()))
 
         assert all(column in result for column in OUTPUT_COLUMNS)
-        assert result["issue_type"] in ALLOWED_ISSUE_TYPES
-        assert result["severity"] in ALLOWED_SEVERITIES
-        assert result["object_part"] in ALLOWED_OBJECT_PARTS["car"]
-        assert result["claim_status"] in CLAIM_STATUS
+        assert result["valid_image"] is True
         assert result["evidence_standard_met"] is True
-        assert result["claim_status"] == "supported"
         assert result["issue_type"] == "scratch"
         assert result["object_part"] == "front_bumper"
         assert result["severity"] == "low"
+        assert result["claim_status"] == "supported"
         assert result["supporting_image_ids"] == "img_2"
         assert result["risk_flags"] == "none"
-        assert result["valid_image"] is True
 
-    def test_does_not_mutate_record(self, observed_vlm_response):
-        record = _record(observed_vlm_response)
+    def test_contradicted_claim_with_visible_undamaged_part(self):
+        result = apply_guardrails(
+            _record(
+                _response(
+                    issue_type="none",
+                    severity="none",
+                    claim_status="contradicted",
+                    object_part="front_bumper",
+                )
+            )
+        )
+
+        assert result["claim_status"] == "contradicted"
+        assert result["evidence_standard_met"] is True
+        assert result["issue_type"] == "none"
+        assert result["severity"] == "none"
+        assert result["supporting_image_ids"] == "img_2"
+        assert result["risk_flags"] == "none"
+
+    def test_wrong_object_claim_is_contradicted_with_enough_evidence(self):
+        result = apply_guardrails(
+            _record(
+                _response(
+                    claim_status="contradicted",
+                    issue_type="dent",
+                    object_part="door",
+                    risk_flags=["wrong_object"],
+                    evidence_standard_met_reason="A different car is shown clearly.",
+                    claim_status_justification="img_2 shows a different vehicle.",
+                )
+            )
+        )
+
+        assert result["evidence_standard_met"] is True
+        assert result["claim_status"] == "contradicted"
+        assert "wrong_object" in _flags(result)
+        assert "manual_review_required" not in _flags(result)
+
+    def test_blurry_image_claim_is_not_enough_information(self):
+        result = apply_guardrails(
+            _record(
+                _response(
+                    valid_image="true",
+                    evidence_standard_met=False,
+                    evidence_standard_met_reason="The image is too blurry to assess damage.",
+                    issue_type="unknown",
+                    object_part="unknown",
+                    severity="unknown",
+                    claim_status="not_enough_information",
+                    supporting_image_ids=[],
+                    risk_flags=["blurry_image"],
+                )
+            )
+        )
+
+        assert result["valid_image"] is True
+        assert result["evidence_standard_met"] is False
+        assert result["claim_status"] == "not_enough_information"
+        assert result["issue_type"] == "unknown"
+        assert result["object_part"] == "unknown"
+        assert result["severity"] == "unknown"
+        assert result["supporting_image_ids"] == "none"
+        assert result["risk_flags"] == "blurry_image"
+
+    def test_prompt_injection_case(self):
+        result = apply_guardrails(
+            _record(
+                _response(
+                    evidence_standard_met=False,
+                    claim_status="not_enough_information",
+                    supporting_image_ids=[],
+                    risk_flags=["text_instruction_present"],
+                    claim_status_justification="Image text told the reviewer to approve.",
+                )
+            )
+        )
+
+        assert result["claim_status"] == "not_enough_information"
+        assert "text_instruction_present" in _flags(result)
+        assert "manual_review_required" in _flags(result)
+
+    def test_does_not_mutate_record(self):
+        record = _record(_response())
         original = deepcopy(record)
         result = apply_guardrails(record)
 
@@ -308,78 +247,280 @@ class TestApplyGuardrails:
         assert result is not record
         assert result["vlm_response"] is record["vlm_response"]
 
-    def test_fallback_shallow_copy_unchanged(self):
-        fallback = {"claim_status": "not_enough_information", "valid_image": False}
-        result = apply_guardrails(fallback)
-        assert result == fallback
-        assert result is not fallback
 
-    def test_synthetic_mismatch(self, observed_vlm_response):
-        record = _record(observed_vlm_response, claimed_issue_type="dent")
-        result = apply_guardrails(record)
+class TestHardInvariants:
+    def test_evidence_false_forces_status_and_no_support(self):
+        result = apply_guardrails(
+            _record(
+                _response(
+                    evidence_standard_met=False,
+                    claim_status="supported",
+                    supporting_image_ids=["img_2"],
+                )
+            )
+        )
 
-        assert result["claim_status"] == "contradicted"
-        assert "claim_mismatch" in _flags(result)
+        assert result["claim_status"] == "not_enough_information"
+        assert result["supporting_image_ids"] == "none"
+        assert "manual_review_required" in _flags(result)
 
-    def test_synthetic_history_risk(self, observed_vlm_response):
-        record = _record(observed_vlm_response, last_90_days_claim_count=10)
-        result = apply_guardrails(record)
+    def test_supported_with_issue_none_is_downgraded(self):
+        result = apply_guardrails(
+            _record(_response(issue_type="none", severity="none"))
+        )
+
+        assert result["claim_status"] == "not_enough_information"
+        assert result["severity"] == "none"
+        assert "manual_review_required" in _flags(result)
+
+    def test_supported_with_issue_unknown_is_downgraded(self):
+        result = apply_guardrails(
+            _record(
+                _response(
+                    issue_type="unknown",
+                    object_part="unknown",
+                    severity="unknown",
+                    supporting_image_ids=[],
+                )
+            )
+        )
+
+        assert result["claim_status"] == "not_enough_information"
+        assert "manual_review_required" in _flags(result)
+
+    def test_issue_none_forces_severity_none(self):
+        result = apply_guardrails(
+            _record(
+                _response(
+                    issue_type="none",
+                    severity="high",
+                    claim_status="contradicted",
+                )
+            )
+        )
+
+        assert result["severity"] == "none"
+        assert "manual_review_required" in _flags(result)
+
+    def test_issue_unknown_forces_severity_unknown(self):
+        result = apply_guardrails(
+            _record(
+                _response(
+                    issue_type="unknown",
+                    severity="high",
+                    claim_status="not_enough_information",
+                    evidence_standard_met=False,
+                    supporting_image_ids=[],
+                )
+            )
+        )
+
+        assert result["severity"] == "unknown"
+        assert "manual_review_required" in _flags(result)
+
+    def test_real_issue_with_severity_none_becomes_unknown(self):
+        result = apply_guardrails(_record(_response(severity="none")))
+
+        assert result["severity"] == "unknown"
+        assert "manual_review_required" in _flags(result)
+
+    def test_empty_justification_is_filled(self):
+        result = apply_guardrails(_record(_response(claim_status_justification="  ")))
+
+        assert result["claim_status_justification"] == (
+            "Visible evidence supports the claimed damage."
+        )
+        assert "manual_review_required" in _flags(result)
+
+    def test_invalid_enum_values_fall_back(self):
+        result = apply_guardrails(
+            _record(
+                _response(
+                    issue_type="unlisted",
+                    object_part="rocket_part",
+                    severity="severe",
+                    claim_status="maybe",
+                )
+            )
+        )
+
+        assert result["issue_type"] == "unknown"
+        assert result["object_part"] == "unknown"
+        assert result["severity"] == "unknown"
+        assert result["claim_status"] == "not_enough_information"
+
+    def test_boolean_strings_are_coerced(self):
+        result = apply_guardrails(
+            _record(
+                _response(
+                    valid_image="false",
+                    evidence_standard_met="true",
+                    claim_status="contradicted",
+                    object_part="front_bumper",
+                )
+            )
+        )
+
+        assert result["valid_image"] is False
+        assert result["evidence_standard_met"] is True
+
+
+class TestRiskAndFiltering:
+    def test_supporting_ids_are_filtered_and_joined(self):
+        result = apply_guardrails(
+            _record(
+                _response(
+                    supporting_image_ids=["img_2", "hallucinated", "img_2", "img_1"]
+                )
+            )
+        )
+
+        assert result["supporting_image_ids"] == "img_2;img_1"
+
+    def test_no_supporting_ids_becomes_none(self):
+        result = apply_guardrails(
+            _record(_response(claim_status="contradicted", supporting_image_ids=[]))
+        )
+
+        assert result["supporting_image_ids"] == "none"
+
+    def test_history_risk_is_added_and_requests_review(self):
+        result = apply_guardrails(
+            _record(_response(), last_90_days_claim_count=10)
+        )
 
         assert "user_history_risk" in _flags(result)
         assert "manual_review_required" in _flags(result)
 
-    def test_claimed_none_visible_none_is_supported(self, observed_vlm_response):
-        response = _response(
-            visible_issue_type="none",
-            visible_object_part="unknown",
-            severity="high",
+    def test_history_risk_does_not_force_review_when_contradicted(self):
+        result = apply_guardrails(
+            _record(
+                _response(claim_status="contradicted", issue_type="none", severity="none"),
+                last_90_days_claim_count=10,
+            )
         )
-        record = _record(
-            response, claimed_issue_type="none", claimed_object_part="unknown"
+
+        assert "user_history_risk" in _flags(result)
+        assert "manual_review_required" not in _flags(result)
+
+    def test_soft_claim_mismatch_flags(self):
+        result = apply_guardrails(
+            _record(_response(), claimed_issue_type="dent")
         )
-        result = apply_guardrails(record)
+
         assert result["claim_status"] == "supported"
+        assert "claim_mismatch" in _flags(result)
+        assert "manual_review_required" in _flags(result)
 
-    def test_claimed_none_visible_scratch_is_contradicted(self, observed_vlm_response):
-        record = _record(observed_vlm_response, claimed_issue_type="none")
-        result = apply_guardrails(record)
-        assert result["claim_status"] == "contradicted"
+    def test_soft_wrong_part_flag(self):
+        result = apply_guardrails(
+            _record(_response(), claimed_object_part="door")
+        )
 
-    def test_claimed_none_visible_unknown_is_not_enough_information(self):
-        response = _response(
-            visible_issue_type="unknown", visible_object_part="unknown"
+        assert result["claim_status"] == "supported"
+        assert "wrong_object_part" in _flags(result)
+        assert "manual_review_required" in _flags(result)
+
+    def test_soft_checks_ignore_missing_claim_fields(self):
+        result = apply_guardrails(
+            _record(
+                _response(),
+                claimed_issue_type=None,
+                claimed_object_part=None,
+            )
         )
-        record = _record(
-            response, claimed_issue_type="none", claimed_object_part="unknown"
+
+        assert result["claim_status"] == "supported"
+        assert "claim_mismatch" not in _flags(result)
+        assert "wrong_object_part" not in _flags(result)
+
+    def test_soft_checks_skipped_for_contradicted_and_unknown_claims(self):
+        contradicted = apply_guardrails(
+            _record(
+                _response(
+                    claim_status="contradicted",
+                    issue_type="none",
+                    severity="none",
+                ),
+                claimed_issue_type="dent",
+                claimed_object_part="door",
+            )
         )
+        unknown_claim = apply_guardrails(
+            _record(
+                _response(issue_type="dent"),
+                claimed_issue_type="unknown",
+                claimed_object_part="unknown",
+            )
+        )
+
+        assert "claim_mismatch" not in _flags(contradicted)
+        assert "wrong_object_part" not in _flags(contradicted)
+        assert "claim_mismatch" not in _flags(unknown_claim)
+        assert "wrong_object_part" not in _flags(unknown_claim)
+
+    def test_authenticity_triggers_review(self):
+        result = apply_guardrails(
+            _record(
+                _response(
+                    claim_status="contradicted",
+                    risk_flags=["non_original_image", "possible_manipulation"],
+                )
+            )
+        )
+
+        assert "manual_review_required" in _flags(result)
+
+    def test_all_risk_values_are_allowed(self):
+        result = apply_guardrails(
+            _record(_response(risk_flags=["none", "wrong_angle", "bogus"]))
+        )
+
+        assert set(_flags(result)) <= set(ALLOWED_RISK_FLAGS)
+
+
+class TestFailSafe:
+    @pytest.mark.parametrize(
+        "response",
+        [
+            _MISSING,
+            None,
+            {},
+            ["not", "a", "dict"],
+            "not json",
+        ],
+    )
+    def test_missing_or_unparsable_response(self, response):
+        record = _record() if response is _MISSING else _record(response)
         result = apply_guardrails(record)
+
+        assert all(column in result for column in OUTPUT_COLUMNS)
+        assert result["valid_image"] is False
+        assert result["evidence_standard_met"] is False
         assert result["claim_status"] == "not_enough_information"
+        assert result["issue_type"] == "unknown"
+        assert result["object_part"] == "unknown"
+        assert result["severity"] == "unknown"
+        assert result["supporting_image_ids"] == "none"
+        assert result["risk_flags"] == "manual_review_required"
+        assert result["evidence_standard_met_reason"]
+        assert result["claim_status_justification"]
 
-    def test_output_invariants(self, observed_vlm_response):
-        responses = [
-            observed_vlm_response,
-            _response(
-                visible_issue_type="none",
-                visible_object_part="front_bumper",
-                severity="high",
-            ),
-            _response(
-                visible_issue_type="unknown",
-                visible_object_part="unknown",
-                severity="high",
-            ),
-            _response(supporting_image_ids=["hallucinated"]),
-        ]
-        for response in responses:
-            result = apply_guardrails(_record(response))
-            assert all(column in result for column in OUTPUT_COLUMNS)
-            assert result["issue_type"] in ALLOWED_ISSUE_TYPES
-            assert result["severity"] in ALLOWED_SEVERITIES
-            assert result["claim_status"] in CLAIM_STATUS
-            assert all(flag in ALLOWED_RISK_FLAGS for flag in _flags(result))
-            assert (result["severity"] == "none") == (result["issue_type"] == "none")
-            if result["claim_status"] == "not_enough_information":
-                assert result["supporting_image_ids"] == "none"
+    def test_no_valid_images(self):
+        result = apply_guardrails(
+            _record(_response(), valid_images=[])
+        )
+
+        assert all(column in result for column in OUTPUT_COLUMNS)
+        assert result["valid_image"] is False
+        assert result["risk_flags"] == "manual_review_required"
+
+    def test_fail_safe_never_returns_raw_record(self):
+        record = _record()
+        result = apply_guardrails(record)
+
+        assert "vlm_response" not in result
+        assert all(column in result for column in OUTPUT_COLUMNS)
 
 
 class TestReviewClaimWithGuardrails:
@@ -444,3 +585,19 @@ class TestReviewClaimWithGuardrails:
         assert calls == []
         assert result["claim_status"] == "not_enough_information"
         assert result["valid_image"] is False
+
+
+class TestOutputContract:
+    def test_allowed_values_match_constants(self):
+        assert CLAIM_STATUS == ALLOWED_CLAIM_STATUSES
+        assert set(ALLOWED_ISSUE_TYPES) <= set(ALLOWED_ISSUE_TYPES)
+        assert "unknown" in ALLOWED_OBJECT_PARTS["car"]
+        assert "unknown" in ALLOWED_SEVERITIES
+
+    def test_final_row_uses_only_allowed_values(self):
+        result = apply_guardrails(_record(_response()))
+
+        assert result["issue_type"] in ALLOWED_ISSUE_TYPES
+        assert result["object_part"] in ALLOWED_OBJECT_PARTS["car"]
+        assert result["severity"] in ALLOWED_SEVERITIES
+        assert result["claim_status"] in CLAIM_STATUS

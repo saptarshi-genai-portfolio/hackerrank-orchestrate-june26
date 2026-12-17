@@ -1,6 +1,7 @@
 import pytest
 
 from code.prompt_builder import (
+    ALLOWED_CLAIM_STATUSES,
     ALLOWED_ISSUE_TYPES,
     ALLOWED_OBJECT_PARTS,
     ALLOWED_RISK_FLAGS,
@@ -223,10 +224,22 @@ class TestResponseSchema:
     def test_enums_match_allowed_constants(self):
         props = RESPONSE_JSON_SCHEMA["properties"]
         quality_items = props["per_image_observations"]["items"]["properties"]["quality_issues"]["items"]
-        assert tuple(props["visible_issue_type"]["enum"]) == ALLOWED_ISSUE_TYPES
+        assert tuple(props["issue_type"]["enum"]) == ALLOWED_ISSUE_TYPES
         assert tuple(props["severity"]["enum"]) == ALLOWED_SEVERITIES
+        assert tuple(props["claim_status"]["enum"]) == ALLOWED_CLAIM_STATUSES
         assert tuple(props["risk_flags"]["items"]["enum"]) == ALLOWED_RISK_FLAGS
         assert tuple(quality_items["enum"]) == QUALITY_ISSUE_FLAGS
+
+    def test_removed_fields_are_absent(self):
+        props = RESPONSE_JSON_SCHEMA["properties"]
+        for removed in (
+            "claimed_issue_visible",
+            "visible_issue_type",
+            "visible_object_part",
+            "text_instruction_present",
+            "justification",
+        ):
+            assert removed not in props
 
     def test_property_order_matches_reasoning_order(self):
         assert list(RESPONSE_JSON_SCHEMA["properties"]) == list(RESPONSE_FIELD_ORDER)
@@ -237,20 +250,20 @@ class TestResponseSchema:
     @pytest.mark.parametrize("claim_object", ["car", "laptop", "package"])
     def test_object_part_enum_is_object_specific(self, claim_object):
         props = build_response_schema(claim_object)["properties"]
-        assert props["visible_object_part"]["enum"] == list(
+        assert props["object_part"]["enum"] == list(
             ALLOWED_OBJECT_PARTS[claim_object]
         )
 
     def test_unexpected_object_falls_back_to_unknown_part(self):
         props = build_response_schema("rocket")["properties"]
-        assert props["visible_object_part"]["enum"] == ["unknown"]
+        assert props["object_part"]["enum"] == ["unknown"]
 
     def test_default_schema_uses_union_of_all_parts(self):
         props = RESPONSE_JSON_SCHEMA["properties"]
         expected = list(dict.fromkeys(
             part for parts in ALLOWED_OBJECT_PARTS.values() for part in parts
         ))
-        assert props["visible_object_part"]["enum"] == expected
+        assert props["object_part"]["enum"] == expected
 
 
 class TestBuildReviewPrompt:
@@ -293,5 +306,9 @@ class TestBuildReviewPrompt:
             "severity",
             "risk_flags",
             "strict JSON",
+            "claim_status",
+            "evidence_standard_met",
+            "not_enough_information",
+            "Do NOT add user_history_risk",
         ]:
             assert marker.lower() in SYSTEM_PROMPT.lower()
