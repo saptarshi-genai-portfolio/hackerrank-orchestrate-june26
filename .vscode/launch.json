@@ -21,7 +21,7 @@
                 "${input:claimsPath}",
                 "--out",
                 "${input:outPath}",
-                "${input:cachedFlag}"
+                "${input:vlmMode}"
             ],
             "cwd": "${workspaceFolder}",
             "console": "integratedTerminal",
@@ -43,17 +43,17 @@
             "default": "debug/out.csv"
         },
         {
-            "id": "cachedFlag",
+            "id": "vlmMode",
             "type": "pickString",
-            "description": "Use cached VLM responses (--cached)?",
+            "description": "VLM mode (cached responses vs live calls)?",
             "options": [
                 {
-                    "label": "Yes (--cached)",
+                    "label": "Cached (--cached)",
                     "value": "--cached"
                 },
                 {
-                    "label": "No (live VLM calls)",
-                    "value": ""
+                    "label": "Live (--live)",
+                    "value": "--live"
                 }
             ],
             "default": "--cached"

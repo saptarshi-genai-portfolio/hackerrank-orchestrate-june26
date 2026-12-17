@@ -75,6 +75,14 @@ def main():
             "debug/{out_filename}__vlm_responses.jsonl instead."
         ),
     )
+
+    parser.add_argument(
+        "--live",
+        dest="cached",
+        action="store_false",
+        help="Force live VLM calls (explicit opposite of --cached).",
+    )
+    
     args = parser.parse_args()
 
     print(f"[init] Claims CSV: {args.claims}")
