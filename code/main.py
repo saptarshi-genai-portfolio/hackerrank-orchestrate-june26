@@ -9,6 +9,14 @@ import argparse
 import csv
 import json
 import sys
+root = str(Path(__file__).resolve().parent.parent)
+if root not in sys.path:
+    sys.path.insert(0, root)
+
+# Remove Python's cached stdlib `code` module (loaded by debugpy)
+# so Python resolves `code` to this project's `code/` package instead.
+if "code" in sys.modules and not hasattr(sys.modules["code"], "__path__"):
+    del sys.modules["code"]
 
 # Support both `python -m code.main` and `python code/main.py` from repo root.
 if __package__ in {None, ""}:
@@ -91,6 +99,9 @@ def main():
     )
     records = claims_joined.to_dict(orient="records")
     print(f"[init] Joined records: {len(records)}")
+
+    keep = {"user_id", "image_paths", "user_claim", "claim_object"}
+    records = [{k: v for k, v in item.items() if k in keep} for item in records]
 
     out_path = Path(args.out)
     vlm_cache = None

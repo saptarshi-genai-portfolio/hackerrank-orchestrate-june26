@@ -2,13 +2,61 @@
     "version": "0.2.0",
     "configurations": [
         {
-            "name": "Python: Current File (.venv)",
+            "name": "Python: Main (.venv)",
             "type": "debugpy",
             "request": "launch",
-            "program": "${file}",
+            "program": "${workspaceFolder}/code/main.py",
+            "cwd": "${workspaceFolder}",
             "console": "integratedTerminal",
             "python": "${workspaceFolder}/.venv/bin/python",
             "justMyCode": true
+        },
+        {
+            "name": "Python: Main Prompt Args (.venv)",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/code/main.py",
+            "args": [
+                "--claims",
+                "${input:claimsPath}",
+                "--out",
+                "${input:outPath}",
+                "${input:cachedFlag}"
+            ],
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal",
+            "python": "${workspaceFolder}/.venv/bin/python",
+            "justMyCode": true
+        }
+    ],
+    "inputs": [
+        {
+            "id": "claimsPath",
+            "type": "promptString",
+            "description": "Path to input claims CSV",
+            "default": "dataset/sample_claims.csv"
+        },
+        {
+            "id": "outPath",
+            "type": "promptString",
+            "description": "Path to output CSV",
+            "default": "debug/out.csv"
+        },
+        {
+            "id": "cachedFlag",
+            "type": "pickString",
+            "description": "Use cached VLM responses (--cached)?",
+            "options": [
+                {
+                    "label": "Yes (--cached)",
+                    "value": "--cached"
+                },
+                {
+                    "label": "No (live VLM calls)",
+                    "value": ""
+                }
+            ],
+            "default": "--cached"
         }
     ]
 }
