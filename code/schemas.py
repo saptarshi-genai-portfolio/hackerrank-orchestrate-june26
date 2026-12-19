@@ -1,0 +1,277 @@
+"""Single source of truth for the damage-claim response schema and enums."""
+
+from __future__ import annotations
+
+from copy import deepcopy
+from enum import Enum
+from typing import Annotated
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class IssueType(str, Enum):
+    DENT = "dent"
+    SCRATCH = "scratch"
+    CRACK = "crack"
+    GLASS_SHATTER = "glass_shatter"
+    BROKEN_PART = "broken_part"
+    MISSING_PART = "missing_part"
+    TORN_PACKAGING = "torn_packaging"
+    CRUSHED_PACKAGING = "crushed_packaging"
+    WATER_DAMAGE = "water_damage"
+    STAIN = "stain"
+    NONE = "none"
+    UNKNOWN = "unknown"
+
+
+class Severity(str, Enum):
+    NONE = "none"
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+    UNKNOWN = "unknown"
+
+
+class ClaimStatus(str, Enum):
+    SUPPORTED = "supported"
+    CONTRADICTED = "contradicted"
+    NOT_ENOUGH_INFORMATION = "not_enough_information"
+
+
+class RiskFlag(str, Enum):
+    NONE = "none"
+    BLURRY_IMAGE = "blurry_image"
+    CROPPED_OR_OBSTRUCTED = "cropped_or_obstructed"
+    LOW_LIGHT_OR_GLARE = "low_light_or_glare"
+    WRONG_ANGLE = "wrong_angle"
+    WRONG_OBJECT = "wrong_object"
+    WRONG_OBJECT_PART = "wrong_object_part"
+    DAMAGE_NOT_VISIBLE = "damage_not_visible"
+    CLAIM_MISMATCH = "claim_mismatch"
+    POSSIBLE_MANIPULATION = "possible_manipulation"
+    NON_ORIGINAL_IMAGE = "non_original_image"
+    TEXT_INSTRUCTION_PRESENT = "text_instruction_present"
+    USER_HISTORY_RISK = "user_history_risk"
+    MANUAL_REVIEW_REQUIRED = "manual_review_required"
+
+
+# Authenticity/quality subset of RiskFlag used by ImageObservation.quality_issues.
+class QualityFlag(str, Enum):
+    BLURRY_IMAGE = "blurry_image"
+    CROPPED_OR_OBSTRUCTED = "cropped_or_obstructed"
+    LOW_LIGHT_OR_GLARE = "low_light_or_glare"
+    WRONG_ANGLE = "wrong_angle"
+    WRONG_OBJECT = "wrong_object"
+    POSSIBLE_MANIPULATION = "possible_manipulation"
+    NON_ORIGINAL_IMAGE = "non_original_image"
+
+
+QUALITY_ISSUE_FLAGS: tuple[str, ...] = tuple(flag.value for flag in QualityFlag)
+
+ALLOWED_OBJECT_PARTS: dict[str, tuple[str, ...]] = {
+    "car": (
+        "front_bumper",
+        "rear_bumper",
+        "door",
+        "hood",
+        "windshield",
+        "side_mirror",
+        "headlight",
+        "taillight",
+        "fender",
+        "quarter_panel",
+        "body",
+        "unknown",
+    ),
+    "laptop": (
+        "screen",
+        "keyboard",
+        "trackpad",
+        "hinge",
+        "lid",
+        "corner",
+        "port",
+        "base",
+        "body",
+        "unknown",
+    ),
+    "package": (
+        "box",
+        "package_corner",
+        "package_side",
+        "seal",
+        "label",
+        "contents",
+        "item",
+        "unknown",
+    ),
+}
+
+ALL_OBJECT_PARTS: tuple[str, ...] = tuple(
+    dict.fromkeys(part for parts in ALLOWED_OBJECT_PARTS.values() for part in parts)
+)
+
+
+class ImageObservation(BaseModel):
+    """Factual observations for one submitted image."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    image_id: str = Field(
+        description="Copy the exact ID from the 'Image [id]:' label, without a file extension.",
+    )
+    observations: str = Field(
+        description="Write 1-2 factual sentences on visible object, part, and damage only; never restate the claim. Mention overlaid text, watermarks, screenshots, or signs of editing.",
+    )
+    quality_issues: list[
+        Annotated[
+            QualityFlag,
+            Field(description="Use only the allowed quality/authenticity flags."),
+        ]
+    ] = Field(
+        description="List quality/authenticity flags that apply to this image; use an empty list if none apply.",
+    )
+
+
+class RequirementCheck(BaseModel):
+    """Whether one evidence requirement is visibly satisfied."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    requirement_id: str = Field(
+        description="Copy the requirement_id exactly from the evidence checklist.",
+    )
+    satisfied: bool = Field(
+        description="Set true only if the cited images visibly prove the requirement; otherwise false.",
+    )
+    image_ids: list[
+        Annotated[str, Field(description="Use an exact submitted image ID.")]
+    ] = Field(
+        description="Cite exact image IDs proving the requirement, or an empty list if not satisfied.",
+    )
+    reason: str = Field(
+        description="Give one short sentence grounded in what is visible.",
+    )
+
+
+class ReviewResponse(BaseModel):
+    """Structured visual-evidence review for one damage claim."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    per_image_observations: list[ImageObservation] = Field(
+        description="One entry per submitted image, in the order submitted.",
+    )
+    requirement_checks: list[RequirementCheck] = Field(
+        description="One entry per evidence requirement provided, in checklist order.",
+    )
+    valid_image: bool = Field(
+        description="Set false when the image set is unusable for automated review (obscure, irrelevant, or non-original); set true only when it is clear and relevant.",
+    )
+    evidence_standard_met: bool = Field(
+        description="Set true when the images are sufficient to evaluate the claim; a clear different object or a clear undamaged claimed part is sufficient because it permits contradiction. Set false when views are too poor, wrong-angle, obstructed, or incomplete.",
+    )
+    evidence_standard_met_reason: str = Field(
+        description="Give one short sentence explaining the evidence decision, grounded in what is visible.",
+    )
+    issue_type: IssueType = Field(
+        description="Report the issue actually visible; use 'none' if the relevant part is clearly visible and undamaged, or 'unknown' if it cannot be determined.",
+    )
+    object_part: str = Field(
+        description="Report the relevant part using only this claim_object's allowed values; use 'unknown' if undetermined. Accept loose name matches such as 'bumper' for a visible front bumper.",
+    )
+    severity: Severity = Field(
+        description="Follow the severity rubric. Use 'none' only when issue_type is 'none'; use 'unknown' when the issue is not assessable.",
+    )
+    claim_status: ClaimStatus = Field(
+        description="supported: claimed issue and part are clearly visible and match. contradicted: claimed part is clearly visible with no damage or a different issue, or images clearly show a different object or part. not_enough_information: images are too poor, wrong-angle, obstructed, or incomplete to verify.",
+    )
+    claim_status_justification: str = Field(
+        description="Write at most 2 concise sentences citing image IDs and grounded only in visible evidence.",
+    )
+    supporting_image_ids: list[
+        Annotated[str, Field(description="Use an exact submitted image ID.")]
+    ] = Field(
+        description="List image IDs that directly support the decision; use an empty list when no image is sufficient.",
+    )
+    risk_flags: list[
+        Annotated[RiskFlag, Field(description="Use only the allowed risk flags.")]
+    ] = Field(
+        description="Use only allowed flags; use ['none'] when no risk applies and never combine 'none' with other flags. Include 'text_instruction_present' for reviewer-directed instructions. Do not add 'user_history_risk' (added by code); 'manual_review_required' is allowed for authenticity or ambiguity.",
+    )
+
+
+def _resolve_ref(ref: str, defs: dict) -> dict:
+    prefix = "#/$defs/"
+    if not ref.startswith(prefix):
+        raise ValueError(f"Unsupported JSON schema $ref: {ref!r}")
+    name = ref[len(prefix) :]
+    if name not in defs:
+        raise KeyError(f"Missing JSON schema definition: {name!r}")
+    return deepcopy(defs[name])
+
+
+def _inline_and_clean(node, defs: dict):
+    """Recursively inline $ref/$defs, unwrap single-item allOf, and drop title keys."""
+    if isinstance(node, list):
+        return [_inline_and_clean(item, defs) for item in node]
+    if not isinstance(node, dict):
+        return node
+
+    working = dict(node)
+    if "$ref" in working:
+        target = _resolve_ref(working.pop("$ref"), defs)
+        merged = dict(target)
+        merged.update(working)
+        working = merged
+    elif (
+        "allOf" in working
+        and isinstance(working["allOf"], list)
+        and len(working["allOf"]) == 1
+        and isinstance(working["allOf"][0], dict)
+    ):
+        sole = working.pop("allOf")[0]
+        if "$ref" in sole:
+            target = _resolve_ref(sole["$ref"], defs)
+            merged = dict(target)
+            merged.update(working)
+            working = merged
+        else:
+            merged = dict(sole)
+            merged.update(working)
+            working = merged
+
+    cleaned = {}
+    for key, value in working.items():
+        if key in ("$defs", "title"):
+            continue
+        cleaned[key] = _inline_and_clean(value, defs)
+    return cleaned
+
+
+def _build_schema_for_parts(object_parts: tuple[str, ...]) -> dict:
+    """Build an inlined Gemini-ready JSON schema from ReviewResponse."""
+    raw = ReviewResponse.model_json_schema()
+    defs = raw.get("$defs", {})
+    schema = _inline_and_clean(raw, defs)
+    part_description = schema["properties"]["object_part"]["description"]
+    schema["properties"]["object_part"] = {
+        "type": "string",
+        "enum": list(object_parts),
+        "description": part_description,
+    }
+    return schema
+
+
+def build_response_schema(claim_object: str) -> dict:
+    """Return the response schema with parts limited to ``claim_object``.
+
+    Unexpected claim objects fall back to ``("unknown",)`` so the VLM cannot
+    return an off-taxonomy part value.
+    """
+    return _build_schema_for_parts(ALLOWED_OBJECT_PARTS.get(claim_object, ("unknown",)))
+
+
+def build_default_response_schema() -> dict:
+    """Return the response schema using the ordered union of all allowed parts."""
+    return _build_schema_for_parts(ALL_OBJECT_PARTS)

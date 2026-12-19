@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pandas as pd
 import pytest
+from pydantic import ValidationError
 
 from code import orchestrator
 from code.guardrails import (
@@ -19,13 +20,13 @@ from code.guardrails import (
     validate_supporting_image_ids,
 )
 from code.prompt_builder import (
-    ALLOWED_CLAIM_STATUSES,
     ALLOWED_ISSUE_TYPES,
     ALLOWED_OBJECT_PARTS,
     ALLOWED_RISK_FLAGS,
     ALLOWED_SEVERITIES,
 )
 from code.record_processor import OUTPUT_COLUMNS
+from code.schemas import ReviewResponse
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -588,12 +589,6 @@ class TestReviewClaimWithGuardrails:
 
 
 class TestOutputContract:
-    def test_allowed_values_match_constants(self):
-        assert CLAIM_STATUS == ALLOWED_CLAIM_STATUSES
-        assert set(ALLOWED_ISSUE_TYPES) <= set(ALLOWED_ISSUE_TYPES)
-        assert "unknown" in ALLOWED_OBJECT_PARTS["car"]
-        assert "unknown" in ALLOWED_SEVERITIES
-
     def test_final_row_uses_only_allowed_values(self):
         result = apply_guardrails(_record(_response()))
 
@@ -601,3 +596,55 @@ class TestOutputContract:
         assert result["object_part"] in ALLOWED_OBJECT_PARTS["car"]
         assert result["severity"] in ALLOWED_SEVERITIES
         assert result["claim_status"] in CLAIM_STATUS
+
+    def test_valid_response_matches_expected_final_columns(self):
+        response = _response()
+        # Confirm it takes the strict Pydantic validation path.
+        ReviewResponse.model_validate(response)
+
+        result = apply_guardrails(_record(response))
+        assert {col: result[col] for col in OUTPUT_COLUMNS} == {
+            "user_id": "user_001",
+            "image_paths": "img_1.jpg;img_2.jpg",
+            "user_claim": "Customer: my front bumper is scratched",
+            "claim_object": "car",
+            "evidence_standard_met": True,
+            "evidence_standard_met_reason": "The claimed part is clearly visible.",
+            "risk_flags": "none",
+            "issue_type": "scratch",
+            "object_part": "front_bumper",
+            "claim_status": "supported",
+            "claim_status_justification": "Scratch visible in img_2.",
+            "supporting_image_ids": "img_2",
+            "valid_image": True,
+            "severity": "low",
+        }
+
+    def test_invalid_enum_uses_lenient_path_with_same_output(self):
+        response = _response(
+            claim_status="Supported",
+            issue_type="scratched surface",
+            severity="severe",
+            risk_flags=["none", "bogus", "blurry image"],
+        )
+        # Confirm it falls back via ValidationError to the lenient path.
+        with pytest.raises(ValidationError):
+            ReviewResponse.model_validate(response)
+
+        result = apply_guardrails(_record(response))
+        assert {col: result[col] for col in OUTPUT_COLUMNS} == {
+            "user_id": "user_001",
+            "image_paths": "img_1.jpg;img_2.jpg",
+            "user_claim": "Customer: my front bumper is scratched",
+            "claim_object": "car",
+            "evidence_standard_met": True,
+            "evidence_standard_met_reason": "The claimed part is clearly visible.",
+            "risk_flags": "blurry_image",
+            "issue_type": "scratch",
+            "object_part": "front_bumper",
+            "claim_status": "supported",
+            "claim_status_justification": "Scratch visible in img_2.",
+            "supporting_image_ids": "img_2",
+            "valid_image": True,
+            "severity": "unknown",
+        }

@@ -1,16 +1,18 @@
+import socket
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from google import genai
 from PIL import Image
-
-from code import vlm_client
 
 # Allow `from code...` imports when running pytest from the repo root.
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+
+from code import vlm_client
 
 
 def _make_image(path: Path, size=(32, 24), color=(200, 100, 50), fmt="JPEG"):
@@ -93,6 +95,23 @@ def user_history():
 
 
 # --- Step 5 fixtures (additive; keep the existing 129 tests green) -----------
+
+
+@pytest.fixture(autouse=True)
+def offline_safety_net(monkeypatch):
+    """Block real genai.Client creation and network connections in all tests."""
+
+    def _forbid_genai_client(*args, **kwargs):
+        raise RuntimeError("Real genai.Client use is forbidden in tests")
+
+    def _forbid_network(*args, **kwargs):
+        raise RuntimeError("Network access is forbidden in tests")
+
+    monkeypatch.setattr(genai, "Client", _forbid_genai_client)
+    monkeypatch.setattr(socket.socket, "connect", _forbid_network)
+    monkeypatch.setattr(socket, "create_connection", _forbid_network)
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("LLM_REQUEST_INTERVAL", "0")
 
 
 @pytest.fixture(autouse=True)

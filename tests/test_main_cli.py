@@ -97,7 +97,7 @@ class TestMainCli:
         out_path = tmp_path / "sample_output.csv"
         calls = []
 
-        def fake_review_claim(record, evidence_requirements):
+        def fake_review_claim(record, evidence_requirements, *, vlm_cache=None):
             calls.append((record["user_id"], len(evidence_requirements)))
             return _stub_result(record)
 
@@ -135,7 +135,7 @@ class TestMainCli:
 
         claims, history, requirements = _write_inputs(tmp_path)
 
-        def fake_review_claim(record, evidence_requirements):
+        def fake_review_claim(record, evidence_requirements, *, vlm_cache=None):
             return _stub_result(record)
 
         monkeypatch.chdir(tmp_path)
@@ -165,7 +165,7 @@ class TestMainCli:
         claims, history, requirements = _write_inputs(tmp_path)
         out_path = tmp_path / "nested" / "dir" / "out.csv"
 
-        def fake_review_claim(record, evidence_requirements):
+        def fake_review_claim(record, evidence_requirements, *, vlm_cache=None):
             return _stub_result(record)
 
         monkeypatch.chdir(tmp_path)

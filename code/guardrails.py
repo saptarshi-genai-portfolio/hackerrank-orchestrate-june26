@@ -13,15 +13,22 @@ import json
 import math
 import re
 
-from code.prompt_builder import (
-    ALLOWED_CLAIM_STATUSES,
-    ALLOWED_ISSUE_TYPES,
-    ALLOWED_OBJECT_PARTS,
-    ALLOWED_RISK_FLAGS,
-    ALLOWED_SEVERITIES,
-)
-from code.record_processor import OUTPUT_COLUMNS
+from pydantic import ValidationError
 
+from code.record_processor import OUTPUT_COLUMNS
+from code.schemas import (
+    ALLOWED_OBJECT_PARTS,
+    ClaimStatus,
+    IssueType,
+    ReviewResponse,
+    RiskFlag,
+    Severity,
+)
+
+ALLOWED_ISSUE_TYPES = tuple(e.value for e in IssueType)
+ALLOWED_SEVERITIES = tuple(e.value for e in Severity)
+ALLOWED_CLAIM_STATUSES = tuple(e.value for e in ClaimStatus)
+ALLOWED_RISK_FLAGS = tuple(e.value for e in RiskFlag)
 
 CLAIM_STATUS = ALLOWED_CLAIM_STATUSES
 
@@ -212,20 +219,39 @@ def apply_guardrails(record) -> dict:
     if not isinstance(response, dict) or not response:
         return _fail_safe(record)
 
-    issue_type = normalize_issue_type(response.get("issue_type"))
-    object_part = normalize_object_part(response.get("object_part"), record.get("claim_object"))
-    severity = normalize_severity(response.get("severity"))
-    claim_status = normalize_claim_status(response.get("claim_status"))
-    valid_image = _is_truthy(response.get("valid_image"))
-    evidence_met = _is_truthy(response.get("evidence_standard_met"))
+    try:
+        validated = ReviewResponse.model_validate(response)
+    except ValidationError:
+        validated = None
 
-    evidence_reason = response.get("evidence_standard_met_reason")
+    if validated is not None:
+        issue_type = validated.issue_type.value
+        object_part = normalize_object_part(validated.object_part, record.get("claim_object"))
+        severity = validated.severity.value
+        claim_status = validated.claim_status.value
+        valid_image = validated.valid_image
+        evidence_met = validated.evidence_standard_met
+        evidence_reason = validated.evidence_standard_met_reason
+        justification = validated.claim_status_justification
+        raw_supporting_ids = validated.supporting_image_ids
+        raw_risk_flags = [flag.value for flag in validated.risk_flags]
+    else:
+        issue_type = normalize_issue_type(response.get("issue_type"))
+        object_part = normalize_object_part(response.get("object_part"), record.get("claim_object"))
+        severity = normalize_severity(response.get("severity"))
+        claim_status = normalize_claim_status(response.get("claim_status"))
+        valid_image = _is_truthy(response.get("valid_image"))
+        evidence_met = _is_truthy(response.get("evidence_standard_met"))
+        evidence_reason = response.get("evidence_standard_met_reason")
+        justification = response.get("claim_status_justification")
+        raw_supporting_ids = response.get("supporting_image_ids")
+        raw_risk_flags = response.get("risk_flags")
+
     if isinstance(evidence_reason, str) and evidence_reason.strip():
         evidence_reason = evidence_reason.strip()
     else:
         evidence_reason = _ENOUGH_EVIDENCE_REASON if evidence_met else _NO_EVIDENCE_REASON
 
-    justification = response.get("claim_status_justification")
     justification_missing = not isinstance(justification, str) or not justification.strip()
     justification = justification.strip() if not justification_missing else ""
 
@@ -234,10 +260,8 @@ def apply_guardrails(record) -> dict:
         for image in valid_images
         if isinstance(image, dict) and image.get("image_id") is not None
     }
-    supporting_ids = validate_supporting_image_ids(
-        response.get("supporting_image_ids"), valid_ids
-    )
-    flags = normalize_risk_flags(response.get("risk_flags"))
+    supporting_ids = validate_supporting_image_ids(raw_supporting_ids, valid_ids)
+    flags = normalize_risk_flags(raw_risk_flags)
     fixed = set()
 
     # Hard invariants: repair the model output and request manual review.

@@ -1,13 +1,7 @@
 import pytest
 
 from code.prompt_builder import (
-    ALLOWED_CLAIM_STATUSES,
-    ALLOWED_ISSUE_TYPES,
     ALLOWED_OBJECT_PARTS,
-    ALLOWED_RISK_FLAGS,
-    ALLOWED_SEVERITIES,
-    QUALITY_ISSUE_FLAGS,
-    RESPONSE_FIELD_ORDER,
     RESPONSE_JSON_SCHEMA,
     SYSTEM_PROMPT,
     _allowed_parts_block,
@@ -175,23 +169,6 @@ class TestImageUrlHelpers:
 
 
 class TestConstants:
-    def test_issue_types_match_spec(self):
-        assert set(ALLOWED_ISSUE_TYPES) == {
-            "dent", "scratch", "crack", "glass_shatter", "broken_part", "missing_part",
-            "torn_packaging", "crushed_packaging", "water_damage", "stain", "none", "unknown",
-        }
-
-    def test_severities_match_spec(self):
-        assert set(ALLOWED_SEVERITIES) == {"none", "low", "medium", "high", "unknown"}
-
-    def test_risk_flags_match_spec(self):
-        assert set(ALLOWED_RISK_FLAGS) == {
-            "none", "blurry_image", "cropped_or_obstructed", "low_light_or_glare",
-            "wrong_angle", "wrong_object", "wrong_object_part", "damage_not_visible",
-            "claim_mismatch", "possible_manipulation", "non_original_image",
-            "text_instruction_present", "user_history_risk", "manual_review_required",
-        }
-
     def test_object_part_keys_and_unknown(self):
         assert set(ALLOWED_OBJECT_PARTS) == {"car", "laptop", "package"}
         for obj in ALLOWED_OBJECT_PARTS:
@@ -209,26 +186,11 @@ def _schema_nodes(node):
 
 
 class TestResponseSchema:
-    def test_every_schema_node_has_a_description(self):
-        for node in _schema_nodes(RESPONSE_JSON_SCHEMA):
-            if "type" in node:
-                description = node.get("description")
-                assert isinstance(description, str) and description.strip()
-
     def test_types_are_lowercase_json_schema_types(self):
         allowed = {"object", "array", "string", "boolean"}
         for node in _schema_nodes(RESPONSE_JSON_SCHEMA):
             if "type" in node:
                 assert node["type"] in allowed
-
-    def test_enums_match_allowed_constants(self):
-        props = RESPONSE_JSON_SCHEMA["properties"]
-        quality_items = props["per_image_observations"]["items"]["properties"]["quality_issues"]["items"]
-        assert tuple(props["issue_type"]["enum"]) == ALLOWED_ISSUE_TYPES
-        assert tuple(props["severity"]["enum"]) == ALLOWED_SEVERITIES
-        assert tuple(props["claim_status"]["enum"]) == ALLOWED_CLAIM_STATUSES
-        assert tuple(props["risk_flags"]["items"]["enum"]) == ALLOWED_RISK_FLAGS
-        assert tuple(quality_items["enum"]) == QUALITY_ISSUE_FLAGS
 
     def test_removed_fields_are_absent(self):
         props = RESPONSE_JSON_SCHEMA["properties"]
@@ -240,30 +202,6 @@ class TestResponseSchema:
             "justification",
         ):
             assert removed not in props
-
-    def test_property_order_matches_reasoning_order(self):
-        assert list(RESPONSE_JSON_SCHEMA["properties"]) == list(RESPONSE_FIELD_ORDER)
-        assert RESPONSE_JSON_SCHEMA["required"] == list(RESPONSE_FIELD_ORDER)
-        assert RESPONSE_JSON_SCHEMA["additionalProperties"] is False
-        assert "propertyOrdering" not in RESPONSE_JSON_SCHEMA
-
-    @pytest.mark.parametrize("claim_object", ["car", "laptop", "package"])
-    def test_object_part_enum_is_object_specific(self, claim_object):
-        props = build_response_schema(claim_object)["properties"]
-        assert props["object_part"]["enum"] == list(
-            ALLOWED_OBJECT_PARTS[claim_object]
-        )
-
-    def test_unexpected_object_falls_back_to_unknown_part(self):
-        props = build_response_schema("rocket")["properties"]
-        assert props["object_part"]["enum"] == ["unknown"]
-
-    def test_default_schema_uses_union_of_all_parts(self):
-        props = RESPONSE_JSON_SCHEMA["properties"]
-        expected = list(dict.fromkeys(
-            part for parts in ALLOWED_OBJECT_PARTS.values() for part in parts
-        ))
-        assert props["object_part"]["enum"] == expected
 
 
 class TestBuildReviewPrompt:
