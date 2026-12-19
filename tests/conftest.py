@@ -14,6 +14,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from code import vlm_client
+from code.providers import debug_log
 
 
 def _make_image(path: Path, size=(32, 24), color=(200, 100, 50), fmt="JPEG"):
@@ -99,7 +100,7 @@ def user_history():
 
 
 @pytest.fixture(autouse=True)
-def offline_safety_net(monkeypatch):
+def offline_safety_net(monkeypatch, tmp_path):
     """Block real provider clients and network calls; isolate provider env vars."""
 
     def _forbid_genai_client(*args, **kwargs):
@@ -115,6 +116,7 @@ def offline_safety_net(monkeypatch):
     monkeypatch.setattr(socket.socket, "connect", _forbid_network)
     monkeypatch.setattr(socket, "create_connection", _forbid_network)
     monkeypatch.setattr(requests.Session, "request", _forbid_http)
+    monkeypatch.setattr(debug_log, "LOGS_DIR", tmp_path / "logs")
 
     # Isolate tests from developer environment variables.
     monkeypatch.setenv("DEFAULT_PROVIDER", "google")

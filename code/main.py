@@ -82,6 +82,11 @@ def main():
         action="store_false",
         help="Force live VLM calls (explicit opposite of --cached).",
     )
+    parser.add_argument(
+        "--users",
+        default=None,
+        help="Optional comma-separated list of user_id values to run (e.g. user_003,user_001).",
+    )
     
     args = parser.parse_args()
 
@@ -110,6 +115,24 @@ def main():
 
     keep = {"user_id", "image_paths", "user_claim", "claim_object"}
     records = [{k: v for k, v in item.items() if k in keep} for item in records]
+
+    if args.users is not None:
+        requested = [u.strip() for u in args.users.split(",") if u.strip()]
+        if not requested:
+            raise ValueError("--users must include at least one non-empty user_id.")
+        requested_set = set(requested)
+        records = [
+            item for item in records if str(item.get("user_id", "")).strip() in requested_set
+        ]
+        found_set = {str(item.get("user_id", "")).strip() for item in records}
+        missing = [u for u in requested if u not in found_set]
+        if missing:
+            print(f"[warn] Requested user_id(s) not found in claims CSV: {missing}")
+        if not records:
+            raise ValueError(
+                f"No matching records found for --users={requested!r} in {args.claims}."
+            )
+        print(f"[init] Filtered records by --users: {len(records)}")
 
     out_path = Path(args.out)
     vlm_cache = None

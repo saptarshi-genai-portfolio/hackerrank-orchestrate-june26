@@ -22,6 +22,7 @@ from code.providers import (
     ollama as ollama_provider,
     parse_data_url as _parse_data_url,
 )
+from code.providers.debug_log import elapsed_ms, new_call_id, start_timer, write_vlm_log
 
 
 # Monkeypatchable seam for the shipped code/.env location.
@@ -120,12 +121,27 @@ def call_vlm(prompt: dict, *, provider: str | None = None) -> dict:
     global last_usage
     last_usage = None
 
+    call_id = new_call_id()
+    started = start_timer()
     _load_env()
-    selected = resolve_provider(provider)
+    try:
+        selected = resolve_provider(provider)
+    except Exception as exc:
+        write_vlm_log(
+            call_id=call_id,
+            provider=None,
+            model=None,
+            status="error",
+            duration_ms=elapsed_ms(started),
+            request={"override_supplied": provider is not None},
+            error={"type": type(exc).__name__, "message": str(exc)},
+        )
+        raise
+
     _wait_for_interval(_request_interval())
 
     result, usage = _PROVIDERS[selected](
-        prompt, max_output_tokens=_max_output_tokens()
+        prompt, max_output_tokens=_max_output_tokens(), call_id=call_id
     )
     last_usage = usage
     return result

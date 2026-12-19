@@ -16,6 +16,15 @@ from code.providers import (
     parse_data_url,
     resolve_response_schema,
 )
+from code.providers.debug_log import (
+    elapsed_ms,
+    new_call_id,
+    sanitize_headers,
+    start_timer,
+    summarize_image_bytes,
+    summarize_schema,
+    write_vlm_log,
+)
 
 DEFAULT_OLLAMA_HOST = "http://localhost:11434"
 DEFAULT_OLLAMA_TIMEOUT = 120.0
@@ -84,15 +93,16 @@ def _ollama_keep_alive() -> str | None:
     return raw or None
 
 
-def _build_messages(system_prompt: str, user_content: list[dict]) -> list[dict]:
+def _build_messages(
+    system_prompt: str, user_content: list[dict]
+) -> tuple[list[dict], list[dict]]:
     """Map provider-neutral content blocks to Ollama chat messages.
 
-    Preamble text blocks are grouped into the initial user message. Each image
-    block is emitted in its own user message paired with its immediately
-    preceding text label (e.g. ``Image [img_1]:``) and raw base64 bytes so the
-    ID-to-image binding and ordering stay intact.
+    Returns ``(messages, log_messages)`` where ``log_messages`` replaces raw
+    base64 image payloads with size/hash metadata.
     """
     messages: list[dict] = [{"role": "system", "content": system_prompt}]
+    log_messages: list[dict] = [{"role": "system", "content": system_prompt}]
     pending_texts: list[str] = []
 
     for block in user_content:
@@ -100,23 +110,32 @@ def _build_messages(system_prompt: str, user_content: list[dict]) -> list[dict]:
         if block_type == "text":
             pending_texts.append(block["text"])
         elif block_type == "image_url":
-            _, raw = parse_data_url(block["image_url"]["url"])
+            mime_type, raw = parse_data_url(block["image_url"]["url"])
             encoded = base64.b64encode(raw).decode("ascii")
             label = ""
             if pending_texts:
                 label = pending_texts.pop()
                 if pending_texts:
-                    messages.append(
-                        {"role": "user", "content": "\n\n".join(pending_texts)}
-                    )
+                    joined = "\n\n".join(pending_texts)
+                    messages.append({"role": "user", "content": joined})
+                    log_messages.append({"role": "user", "content": joined})
                     pending_texts = []
             messages.append({"role": "user", "content": label, "images": [encoded]})
+            log_messages.append(
+                {
+                    "role": "user",
+                    "content": label,
+                    "images": [summarize_image_bytes(mime_type, raw, b64_len=len(encoded))],
+                }
+            )
         else:
             raise ValueError(f"Unsupported prompt content type: {block_type!r}")
 
     if pending_texts:
-        messages.append({"role": "user", "content": "\n\n".join(pending_texts)})
-    return messages
+        joined = "\n\n".join(pending_texts)
+        messages.append({"role": "user", "content": joined})
+        log_messages.append({"role": "user", "content": joined})
+    return messages, log_messages
 
 
 def _error_hint(response) -> str:
@@ -157,86 +176,206 @@ def _raise_for_status(response) -> None:
     raise RuntimeError(f"Ollama request failed with HTTP {status}.")
 
 
-def call(prompt: dict, *, max_output_tokens: int) -> tuple[dict, dict | None]:
-    """Send ``prompt`` to Ollama ``/api/chat`` once and return ``(result_dict, usage)``."""
-    model = _ollama_model()
-    host = _ollama_host()
-    timeout = _ollama_timeout()
-    num_ctx = _ollama_num_ctx()
-    keep_alive = _ollama_keep_alive()
-    response_schema = resolve_response_schema(prompt)
+def _safe_response_text(response, limit: int = 4000) -> str | None:
+    text = getattr(response, "text", None)
+    if not isinstance(text, str):
+        return None
+    return text[:limit] if len(text) > limit else text
 
-    options: dict = {
-        "temperature": 0,
-        "num_predict": max_output_tokens,
-    }
-    if num_ctx is not None:
-        options["num_ctx"] = num_ctx
 
-    payload: dict = {
-        "model": model,
-        "messages": _build_messages(prompt["system_prompt"], prompt["user_content"]),
-        "stream": False,
-        "format": response_schema,
-        "options": options,
-    }
-    if keep_alive is not None:
-        payload["keep_alive"] = keep_alive
-
-    headers: dict[str, str] = {"Content-Type": "application/json"}
-    api_key = (os.getenv("OLLAMA_API_KEY") or "").strip()
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-
-    url = f"{host}/api/chat"
-    try:
-        response = requests.post(url, json=payload, headers=headers, timeout=timeout)
-    except requests.Timeout:
-        raise TimeoutError(
-            f"Ollama request timed out after {timeout}s for {host}."
-        ) from None
-    except requests.ConnectionError:
-        raise ConnectionError(f"Could not connect to Ollama host {host}.") from None
-    except requests.RequestException:
-        raise RuntimeError(f"Ollama request failed for {host}.") from None
-
-    _raise_for_status(response)
-
-    try:
-        data = response.json()
-    except (TypeError, ValueError):
-        raise VLMInvalidJSON("Ollama returned invalid JSON response envelope.") from None
-
-    if not isinstance(data, dict):
-        raise ValueError("Ollama response payload must be a JSON object.")
-
-    prompt_tokens = data.get("prompt_eval_count")
-    completion_tokens = data.get("eval_count")
-    total_tokens = (
-        prompt_tokens + completion_tokens
-        if isinstance(prompt_tokens, int) and isinstance(completion_tokens, int)
-        else None
-    )
-    usage = (
-        {
-            "prompt_token_count": prompt_tokens,
-            "candidates_token_count": completion_tokens,
-            "total_token_count": total_tokens,
-        }
-        if prompt_tokens is not None or completion_tokens is not None
-        else None
-    )
-
+def _metadata_summary(data: dict) -> dict:
     message = data.get("message")
-    content = message.get("content") if isinstance(message, dict) else None
-    if not isinstance(content, str) or not content.strip():
-        raise VLMEmptyResponse("Ollama returned an empty response.")
+    return {
+        "done": data.get("done"),
+        "done_reason": data.get("done_reason"),
+        "prompt_eval_count": data.get("prompt_eval_count"),
+        "prompt_eval_cached_count": data.get("prompt_eval_cached_count"),
+        "eval_count": data.get("eval_count"),
+        "total_duration": data.get("total_duration"),
+        "load_duration": data.get("load_duration"),
+        "prompt_eval_duration": data.get("prompt_eval_duration"),
+        "eval_duration": data.get("eval_duration"),
+        "message_keys": list(message.keys()) if isinstance(message, dict) else None,
+        "error": data.get("error"),
+    }
+
+
+def _empty_response_message(meta: dict, max_output_tokens: int, num_ctx: int | None) -> str:
+    return (
+        "Ollama returned an empty response "
+        f"(done={meta.get('done')!r}, done_reason={meta.get('done_reason')!r}, "
+        f"prompt_eval_count={meta.get('prompt_eval_count')!r}, "
+        f"prompt_eval_cached_count={meta.get('prompt_eval_cached_count')!r}, "
+        f"eval_count={meta.get('eval_count')!r}, "
+        f"num_predict={max_output_tokens}, num_ctx={num_ctx!r}, "
+        f"message_keys={meta.get('message_keys')!r})."
+    )
+
+
+def _invalid_json_message(
+    exc: Exception,
+    content: str,
+    meta: dict,
+    max_output_tokens: int,
+    num_ctx: int | None,
+) -> str:
+    fenced = content.lstrip().startswith("```")
+    detail = ""
+    if isinstance(exc, json.JSONDecodeError):
+        detail = f", error={exc.msg!r} at line {exc.lineno} col {exc.colno}"
+    return (
+        "Ollama returned invalid JSON "
+        f"(done_reason={meta.get('done_reason')!r}, "
+        f"prompt_eval_count={meta.get('prompt_eval_count')!r}, "
+        f"eval_count={meta.get('eval_count')!r}, "
+        f"num_predict={max_output_tokens}, num_ctx={num_ctx!r}, "
+        f"content_len={len(content)}, fenced={fenced}{detail})."
+    )
+
+
+def call(
+    prompt: dict, *, max_output_tokens: int, call_id: str | None = None
+) -> tuple[dict, dict | None]:
+    """Send ``prompt`` to Ollama ``/api/chat`` once and return ``(result_dict, usage)``."""
+    cid = call_id or new_call_id()
+    started = start_timer()
+    model = None
+    request_log: dict = {"max_output_tokens": max_output_tokens}
+    response_log: dict | None = None
 
     try:
-        result = json.loads(content)
-    except (TypeError, ValueError):
-        raise VLMInvalidJSON("Ollama returned invalid JSON.") from None
+        model = _ollama_model()
+        host = _ollama_host()
+        timeout = _ollama_timeout()
+        num_ctx = _ollama_num_ctx()
+        keep_alive = _ollama_keep_alive()
+        response_schema = resolve_response_schema(prompt)
 
-    if not isinstance(result, dict):
-        raise ValueError("Ollama response JSON must be an object.")
-    return result, usage
+        options: dict = {
+            "temperature": 0,
+            "num_predict": max_output_tokens,
+        }
+        if num_ctx is not None:
+            options["num_ctx"] = num_ctx
+
+        messages, log_messages = _build_messages(
+            prompt["system_prompt"], prompt["user_content"]
+        )
+        payload: dict = {
+            "model": model,
+            "messages": messages,
+            "stream": False,
+            "format": response_schema,
+            "options": options,
+        }
+        if keep_alive is not None:
+            payload["keep_alive"] = keep_alive
+
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        api_key = (os.getenv("OLLAMA_API_KEY") or "").strip()
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+        url = f"{host}/api/chat"
+        request_log = {
+            "url": url,
+            "host": host,
+            "timeout": timeout,
+            "stream": False,
+            "options": options,
+            "keep_alive": keep_alive,
+            "headers": sanitize_headers(headers),
+            "messages": log_messages,
+            "response_schema": summarize_schema(response_schema),
+        }
+
+        try:
+            response = requests.post(url, json=payload, headers=headers, timeout=timeout)
+        except requests.Timeout:
+            raise TimeoutError(
+                f"Ollama request timed out after {timeout}s for {host}."
+            ) from None
+        except requests.ConnectionError:
+            raise ConnectionError(f"Could not connect to Ollama host {host}.") from None
+        except requests.RequestException:
+            raise RuntimeError(f"Ollama request failed for {host}.") from None
+
+        status_code = getattr(response, "status_code", 200)
+        response_log = {"http_status": status_code}
+
+        if status_code >= 400:
+            response_log["raw_body"] = _safe_response_text(response)
+            _raise_for_status(response)
+
+        try:
+            data = response.json()
+        except (TypeError, ValueError):
+            response_log["raw_body"] = _safe_response_text(response)
+            raise VLMInvalidJSON("Ollama returned invalid JSON response envelope.") from None
+
+        if not isinstance(data, dict):
+            response_log["raw_payload_type"] = type(data).__name__
+            raise ValueError("Ollama response payload must be a JSON object.")
+
+        meta = _metadata_summary(data)
+        response_log.update(meta)
+
+        prompt_tokens = data.get("prompt_eval_count")
+        completion_tokens = data.get("eval_count")
+        total_tokens = (
+            prompt_tokens + completion_tokens
+            if isinstance(prompt_tokens, int) and isinstance(completion_tokens, int)
+            else None
+        )
+        usage = (
+            {
+                "prompt_token_count": prompt_tokens,
+                "candidates_token_count": completion_tokens,
+                "total_token_count": total_tokens,
+            }
+            if prompt_tokens is not None or completion_tokens is not None
+            else None
+        )
+        response_log["usage"] = usage
+
+        message = data.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        response_log["raw_content"] = content
+
+        if not isinstance(content, str) or not content.strip():
+            raise VLMEmptyResponse(_empty_response_message(meta, max_output_tokens, num_ctx))
+
+        try:
+            result = json.loads(content)
+        except (TypeError, ValueError) as exc:
+            raise VLMInvalidJSON(
+                _invalid_json_message(exc, content, meta, max_output_tokens, num_ctx)
+            ) from None
+
+        if not isinstance(result, dict):
+            response_log["parsed_type"] = type(result).__name__
+            raise ValueError("Ollama response JSON must be an object.")
+
+        response_log["parsed_result"] = result
+        write_vlm_log(
+            call_id=cid,
+            provider="ollama",
+            model=model,
+            status="ok",
+            duration_ms=elapsed_ms(started),
+            request=request_log,
+            response=response_log,
+        )
+        return result, usage
+    except Exception as exc:
+        write_vlm_log(
+            call_id=cid,
+            provider="ollama",
+            model=model,
+            status="error",
+            duration_ms=elapsed_ms(started),
+            request=request_log,
+            response=response_log,
+            error={"type": type(exc).__name__, "message": str(exc)},
+        )
+        raise

@@ -186,3 +186,87 @@ class TestMainCli:
 
         sidecar = tmp_path / "debug" / "out_vlm_responses.jsonl"
         assert sidecar.exists()
+
+    def test_users_filter_runs_only_selected_users(self, monkeypatch, tmp_path):
+        import pytest
+        import code.main as main_module
+
+        claims = tmp_path / "claims.csv"
+        history = tmp_path / "user_history.csv"
+        requirements = tmp_path / "evidence_requirements.csv"
+        out_path = tmp_path / "filtered.csv"
+
+        pd.DataFrame(
+            [
+                {"user_id": "user_001", "image_paths": "a.jpg", "user_claim": "c1", "claim_object": "car"},
+                {"user_id": "user_002", "image_paths": "b.jpg", "user_claim": "c2", "claim_object": "car"},
+                {"user_id": "user_003", "image_paths": "c.jpg", "user_claim": "c3", "claim_object": "car"},
+            ]
+        ).to_csv(claims, index=False)
+        pd.DataFrame(
+            [
+                {"user_id": "user_001", "past_claim_count": 0, "rejected_claim": 0, "last_90_days_claim_count": 0, "history_flags": "none"},
+                {"user_id": "user_002", "past_claim_count": 0, "rejected_claim": 0, "last_90_days_claim_count": 0, "history_flags": "none"},
+                {"user_id": "user_003", "past_claim_count": 0, "rejected_claim": 0, "last_90_days_claim_count": 0, "history_flags": "none"},
+            ]
+        ).to_csv(history, index=False)
+        pd.DataFrame(
+            [
+                {
+                    "requirement_id": "REQ_GENERAL_OBJECT_PART",
+                    "claim_object": "all",
+                    "issue_type": "any",
+                    "object_part": "any",
+                    "requires_clear_object": True,
+                    "requires_clear_damage": True,
+                    "requires_closeup_damage": False,
+                    "requires_context_view": False,
+                    "requires_multi_angle": False,
+                    "requires_scale_reference": False,
+                    "requires_non_screenshot": True,
+                    "severity_min": "low",
+                    "notes": "test",
+                }
+            ]
+        ).to_csv(requirements, index=False)
+
+        calls = []
+
+        def fake_review_claim(record, evidence_requirements, *, vlm_cache=None):
+            calls.append(record["user_id"])
+            return _stub_result(record)
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(main_module, "USER_HISTORY_CSV", history)
+        monkeypatch.setattr(main_module, "EVIDENCE_REQUIREMENTS_CSV", requirements)
+        monkeypatch.setattr(main_module, "review_claim", fake_review_claim)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["main.py", "--claims", str(claims), "--out", str(out_path), "--users=user_003, user_001"],
+        )
+
+        main_module.main()
+
+        assert calls == ["user_001", "user_003"]
+        with out_path.open(newline="", encoding="utf-8") as handle:
+            rows = list(csv.DictReader(handle))
+        assert [r["user_id"] for r in rows] == ["user_001", "user_003"]
+
+        # Unmatched user raises clearly
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["main.py", "--claims", str(claims), "--out", str(out_path), "--users=user_999"],
+        )
+        with pytest.raises(ValueError, match="No matching records"):
+            main_module.main()
+
+        # Blank --users raises clearly
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["main.py", "--claims", str(claims), "--out", str(out_path), "--users= , "],
+        )
+        with pytest.raises(ValueError, match="non-empty user_id"):
+            main_module.main()

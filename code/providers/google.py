@@ -11,6 +11,14 @@ from code.providers import (
     parse_data_url,
     resolve_response_schema,
 )
+from code.providers.debug_log import (
+    elapsed_ms,
+    new_call_id,
+    start_timer,
+    summarize_image_bytes,
+    summarize_schema,
+    write_vlm_log,
+)
 
 DEFAULT_GEMINI_MODEL = "gemini-3.1-flash-lite"
 
@@ -18,19 +26,25 @@ DEFAULT_GEMINI_MODEL = "gemini-3.1-flash-lite"
 _THINKING_MODEL_MARKERS = ("gemini-2.5", "gemini-3")
 
 
-def _to_parts(user_content: list[dict], types) -> list:
-    """Convert prompt-builder content blocks to Gemini parts, preserving order."""
+def _to_parts(user_content: list[dict], types) -> tuple[list, list[dict]]:
+    """Convert prompt-builder content blocks to Gemini parts and redacted log entries."""
     parts = []
+    log_parts = []
     for block in user_content:
         block_type = block.get("type")
         if block_type == "text":
-            parts.append(types.Part.from_text(text=block["text"]))
+            text = block["text"]
+            parts.append(types.Part.from_text(text=text))
+            log_parts.append({"type": "text", "text": text})
         elif block_type == "image_url":
             mime_type, raw = parse_data_url(block["image_url"]["url"])
             parts.append(types.Part.from_bytes(data=raw, mime_type=mime_type))
+            log_parts.append(
+                {"type": "image", **summarize_image_bytes(mime_type, raw)}
+            )
         else:
             raise ValueError(f"Unsupported prompt content type: {block_type!r}")
-    return parts
+    return parts, log_parts
 
 
 def _supports_thinking(model: str) -> bool:
@@ -43,72 +57,122 @@ def _thinking_config(model: str, types):
     """Build a thinking config only when the model supports it and env is set."""
     raw = os.getenv("GEMINI_THINKING_BUDGET")
     if not raw or not _supports_thinking(model):
-        return None
+        return None, None
     try:
         budget = int(raw)
     except (TypeError, ValueError):
-        return None
+        return None, None
     if budget < 0:
-        return None
-    return types.ThinkingConfig(thinking_budget=budget)
+        return None, None
+    return types.ThinkingConfig(thinking_budget=budget), budget
 
 
-def call(prompt: dict, *, max_output_tokens: int) -> tuple[dict, dict | None]:
+def call(
+    prompt: dict, *, max_output_tokens: int, call_id: str | None = None
+) -> tuple[dict, dict | None]:
     """Send ``prompt`` to Google Gemini once and return ``(result_dict, usage)``."""
-    api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
-    if not api_key:
-        raise ValueError("GEMINI_API_KEY is required when using the google provider.")
+    cid = call_id or new_call_id()
+    started = start_timer()
+    model = None
+    request_log: dict = {"max_output_tokens": max_output_tokens}
+    response_log: dict | None = None
 
-    from google import genai
-    from google.genai import types
+    try:
+        api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
+        if not api_key:
+            raise ValueError("GEMINI_API_KEY is required when using the google provider.")
 
-    response_schema = resolve_response_schema(prompt)
-    model = (os.getenv("GEMINI_MODEL") or "").strip() or DEFAULT_GEMINI_MODEL
+        from google import genai
+        from google.genai import types
 
-    client = genai.Client()
-    config_kwargs = {
-        "system_instruction": prompt["system_prompt"],
-        "response_mime_type": "application/json",
-        "response_json_schema": response_schema,
-        "temperature": 0,
-        "candidate_count": 1,
-        "max_output_tokens": max_output_tokens,
-    }
-    thinking_config = _thinking_config(model, types)
-    if thinking_config is not None:
-        config_kwargs["thinking_config"] = thinking_config
-    config = types.GenerateContentConfig(**config_kwargs)
+        response_schema = resolve_response_schema(prompt)
+        model = (os.getenv("GEMINI_MODEL") or "").strip() or DEFAULT_GEMINI_MODEL
 
-    response = client.models.generate_content(
-        model=model,
-        contents=_to_parts(prompt["user_content"], types),
-        config=config,
-    )
+        config_kwargs = {
+            "system_instruction": prompt["system_prompt"],
+            "response_mime_type": "application/json",
+            "response_json_schema": response_schema,
+            "temperature": 0,
+            "candidate_count": 1,
+            "max_output_tokens": max_output_tokens,
+        }
+        thinking_config, thinking_budget = _thinking_config(model, types)
+        if thinking_config is not None:
+            config_kwargs["thinking_config"] = thinking_config
+        config = types.GenerateContentConfig(**config_kwargs)
 
-    usage = None
-    usage_meta = getattr(response, "usage_metadata", None)
-    if usage_meta is not None:
-        usage = {
-            key: getattr(usage_meta, key, None)
-            for key in (
-                "prompt_token_count",
-                "candidates_token_count",
-                "total_token_count",
-            )
+        contents, log_parts = _to_parts(prompt["user_content"], types)
+        request_log = {
+            "system_prompt": prompt["system_prompt"],
+            "contents": log_parts,
+            "temperature": 0,
+            "candidate_count": 1,
+            "max_output_tokens": max_output_tokens,
+            "thinking_budget": thinking_budget,
+            "response_schema": summarize_schema(response_schema),
         }
 
-    parsed = getattr(response, "parsed", None)
-    if parsed is not None:
-        result = parsed.model_dump() if hasattr(parsed, "model_dump") else parsed
-    else:
-        text = getattr(response, "text", None)
-        if not text:
-            raise VLMEmptyResponse("Gemini returned an empty response.")
-        try:
-            result = json.loads(text)
-        except (TypeError, ValueError):
-            raise VLMInvalidJSON("Gemini returned invalid JSON.") from None
+        client = genai.Client()
+        response = client.models.generate_content(
+            model=model,
+            contents=contents,
+            config=config,
+        )
 
-    if not isinstance(result, dict):
-        raise ValueError("Gemini response JSON must be an object.")
-    return result, usage
+        usage = None
+        usage_meta = getattr(response, "usage_metadata", None)
+        if usage_meta is not None:
+            usage = {
+                key: getattr(usage_meta, key, None)
+                for key in (
+                    "prompt_token_count",
+                    "candidates_token_count",
+                    "total_token_count",
+                )
+            }
+
+        parsed = getattr(response, "parsed", None)
+        text = getattr(response, "text", None)
+        response_log = {
+            "has_parsed": parsed is not None,
+            "raw_text": text if isinstance(text, str) else None,
+            "usage": usage,
+        }
+
+        if parsed is not None:
+            result = parsed.model_dump() if hasattr(parsed, "model_dump") else parsed
+        else:
+            if not text:
+                raise VLMEmptyResponse("Gemini returned an empty response.")
+            try:
+                result = json.loads(text)
+            except (TypeError, ValueError):
+                raise VLMInvalidJSON("Gemini returned invalid JSON.") from None
+
+        if not isinstance(result, dict):
+            response_log["parsed_type"] = type(result).__name__
+            raise ValueError("Gemini response JSON must be an object.")
+
+        response_log["parsed_result"] = result
+        write_vlm_log(
+            call_id=cid,
+            provider="google",
+            model=model,
+            status="ok",
+            duration_ms=elapsed_ms(started),
+            request=request_log,
+            response=response_log,
+        )
+        return result, usage
+    except Exception as exc:
+        write_vlm_log(
+            call_id=cid,
+            provider="google",
+            model=model,
+            status="error",
+            duration_ms=elapsed_ms(started),
+            request=request_log,
+            response=response_log,
+            error={"type": type(exc).__name__, "message": str(exc)},
+        )
+        raise
