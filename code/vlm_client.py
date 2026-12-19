@@ -1,22 +1,27 @@
-"""Step 5a: one Gemini VLM call with structured JSON output.
+"""Step 5a: multi-provider VLM call boundary with structured JSON output.
 
-This module owns the API boundary: dotenv loading, request spacing, content
-conversion, generation config, token-usage capture, and response parsing. It
-does not build prompts and never reads a claim record. SDK errors propagate so
-a separate runner can add retries; there are no retries and no concurrency here.
+This module owns the shared API boundary: dotenv loading, provider selection,
+request spacing, token-usage capture, and common exception types. It does not
+build prompts and never reads a claim record. There are no retries and no
+concurrency here.
 """
 
 from __future__ import annotations
 
-import base64
-import json
 import os
 import time
 from pathlib import Path
 
 from dotenv import load_dotenv
-from google import genai
-from google.genai import types
+from google import genai  # Re-exported seam for tests patching vlm_client.genai.Client
+
+from code.providers import (
+    VLMEmptyResponse,
+    VLMInvalidJSON,
+    google as google_provider,
+    ollama as ollama_provider,
+    parse_data_url as _parse_data_url,
+)
 
 
 # Monkeypatchable seam for the shipped code/.env location.
@@ -31,18 +36,13 @@ _sleep = time.sleep
 # Token usage from the most recent call, for the evaluation report.
 last_usage: dict | None = None
 
-# Model families with a configurable thinking budget.
-_THINKING_MODEL_MARKERS = ("gemini-2.5", "gemini-3")
-
 _DEFAULT_MAX_OUTPUT_TOKENS = 2048
+_DEFAULT_PROVIDER = "google"
 
-
-class VLMEmptyResponse(ValueError):
-    """Gemini returned no usable response payload."""
-
-
-class VLMInvalidJSON(ValueError):
-    """Gemini's text response could not be decoded as JSON."""
+_PROVIDERS = {
+    "google": google_provider.call,
+    "ollama": ollama_provider.call,
+}
 
 
 def get_last_usage() -> dict | None:
@@ -60,41 +60,11 @@ def _load_env() -> None:
     load_dotenv(_MODULE_ENV_PATH)
 
 
-def _parse_data_url(url: str) -> tuple[str, bytes]:
-    """Return ``(mime_type, raw_bytes)`` for a ``data:<mime>;base64,<b64>`` URL."""
-    if not isinstance(url, str) or not url.startswith("data:"):
-        raise ValueError("Image block must contain a data URL.")
-
-    header, separator, payload = url.partition(",")
-    if not separator or ";base64" not in header:
-        raise ValueError("Malformed data URL in image block.")
-
-    mime_type = header[len("data:") :].split(";", 1)[0] or "application/octet-stream"
-    try:
-        raw = base64.b64decode(payload, validate=True)
-    except (ValueError, base64.binascii.Error):
-        raise ValueError("Malformed base64 payload in image block.") from None
-    return mime_type, raw
-
-
-def _to_parts(user_content: list[dict]) -> list[types.Part]:
-    """Convert prompt-builder content blocks to Gemini parts, preserving order."""
-    parts = []
-    for block in user_content:
-        block_type = block.get("type")
-        if block_type == "text":
-            parts.append(types.Part.from_text(text=block["text"]))
-        elif block_type == "image_url":
-            mime_type, raw = _parse_data_url(block["image_url"]["url"])
-            parts.append(types.Part.from_bytes(data=raw, mime_type=mime_type))
-        else:
-            raise ValueError(f"Unsupported prompt content type: {block_type!r}")
-    return parts
-
-
 def _request_interval() -> float:
     """Read LLM_REQUEST_INTERVAL at call time; default 6 seconds; 0 disables."""
-    raw = os.getenv("LLM_REQUEST_INTERVAL", "6")
+    raw = (os.getenv("LLM_REQUEST_INTERVAL") or "").strip()
+    if not raw:
+        return 6.0
     try:
         interval = float(raw)
     except (TypeError, ValueError):
@@ -124,90 +94,38 @@ def _max_output_tokens() -> int:
     return value if value > 0 else _DEFAULT_MAX_OUTPUT_TOKENS
 
 
-def _supports_thinking(model: str) -> bool:
-    """Whether the selected model family exposes a thinking budget."""
-    name = str(model).strip().lower()
-    return any(marker in name for marker in _THINKING_MODEL_MARKERS)
+def resolve_provider(provider: str | None = None) -> str:
+    """Resolve the provider from an explicit override or ``DEFAULT_PROVIDER``.
+
+    Missing or blank values fall back to ``"google"``. Any unrecognized value
+    raises a secret-free ``ValueError`` listing the allowed providers.
+    """
+    raw = provider if provider is not None else os.getenv("DEFAULT_PROVIDER")
+    normalized = (raw or "").strip().lower()
+    if not normalized:
+        return _DEFAULT_PROVIDER
+    if normalized not in _PROVIDERS:
+        allowed = ", ".join(_PROVIDERS)
+        raise ValueError(f"Unsupported provider. Allowed values: {allowed}.")
+    return normalized
 
 
-def _thinking_config(model: str) -> types.ThinkingConfig | None:
-    """Build a thinking config only when the model supports it and env is set."""
-    raw = os.getenv("GEMINI_THINKING_BUDGET")
-    if not raw or not _supports_thinking(model):
-        return None
-    try:
-        budget = int(raw)
-    except (TypeError, ValueError):
-        return None
-    if budget < 0:
-        return None
-    return types.ThinkingConfig(thinking_budget=budget)
+def call_vlm(prompt: dict, *, provider: str | None = None) -> dict:
+    """Send ``prompt`` to the selected VLM provider once and return a JSON dict.
 
-
-def call_vlm(prompt: dict) -> dict:
-    """Send ``prompt`` to Gemini once and return the parsed JSON object.
-
-    Uses the schema carried by the prompt, falling back to the module default
-    for older callers. Captures token usage in ``last_usage``; does not retry.
+    Uses ``provider`` when given; otherwise reads ``DEFAULT_PROVIDER`` (falling
+    back to ``"google"`` when missing or blank). Captures normalized token usage
+    in ``last_usage``; does not retry.
     """
     global last_usage
     last_usage = None
 
     _load_env()
+    selected = resolve_provider(provider)
     _wait_for_interval(_request_interval())
 
-    response_schema = prompt.get("response_schema")
-    if response_schema is None:
-        # Lazy import keeps this module free of claim/prompt dependencies at
-        # import time and preserves the default for existing callers.
-        from code.prompt_builder import RESPONSE_JSON_SCHEMA
-
-        response_schema = RESPONSE_JSON_SCHEMA
-
-    client = genai.Client()
-    model = os.getenv("GEMINI_MODEL") or "gemini-3.5-flash-lite"
-    config_kwargs = {
-        "system_instruction": prompt["system_prompt"],
-        "response_mime_type": "application/json",
-        "response_json_schema": response_schema,
-        "temperature": 0,
-        "candidate_count": 1,
-        "max_output_tokens": _max_output_tokens(),
-    }
-    thinking_config = _thinking_config(model)
-    if thinking_config is not None:
-        config_kwargs["thinking_config"] = thinking_config
-    config = types.GenerateContentConfig(**config_kwargs)
-
-    response = client.models.generate_content(
-        model=model,
-        contents=_to_parts(prompt["user_content"]),
-        config=config,
+    result, usage = _PROVIDERS[selected](
+        prompt, max_output_tokens=_max_output_tokens()
     )
-
-    usage = getattr(response, "usage_metadata", None)
-    if usage is not None:
-        last_usage = {
-            key: getattr(usage, key, None)
-            for key in (
-                "prompt_token_count",
-                "candidates_token_count",
-                "total_token_count",
-            )
-        }
-
-    parsed = getattr(response, "parsed", None)
-    if parsed is not None:
-        result = parsed.model_dump() if hasattr(parsed, "model_dump") else parsed
-    else:
-        text = getattr(response, "text", None)
-        if not text:
-            raise VLMEmptyResponse("Gemini returned an empty response.")
-        try:
-            result = json.loads(text)
-        except (TypeError, ValueError):
-            raise VLMInvalidJSON("Gemini returned invalid JSON.") from None
-
-    if not isinstance(result, dict):
-        raise ValueError("Gemini response JSON must be an object.")
+    last_usage = usage
     return result

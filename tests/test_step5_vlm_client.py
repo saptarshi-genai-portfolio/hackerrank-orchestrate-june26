@@ -9,7 +9,14 @@ from google.genai import types
 
 from code import vlm_client
 from code.prompt_builder import RESPONSE_JSON_SCHEMA, SYSTEM_PROMPT, build_response_schema
-from code.vlm_client import VLMEmptyResponse, VLMInvalidJSON, call_vlm, get_last_usage
+from code.providers import ollama as ollama_provider
+from code.vlm_client import (
+    VLMEmptyResponse,
+    VLMInvalidJSON,
+    call_vlm,
+    get_last_usage,
+    resolve_provider,
+)
 
 
 def _prompt():
@@ -124,7 +131,7 @@ class TestCallVlmMapping:
     def test_default_model(self, monkeypatch, genai_stub):
         monkeypatch.delenv("GEMINI_MODEL", raising=False)
         call_vlm(_prompt())
-        assert genai_stub["calls"][0]["model"] == "gemini-3.5-flash-lite"
+        assert genai_stub["calls"][0]["model"] == "gemini-3.1-flash-lite"
 
     def test_text_blocks_keep_order(self, genai_stub):
         prompt = {
@@ -276,3 +283,101 @@ class TestEnvLoading:
         assert os.environ["STEP5_ROOT_MARKER"] == "from-root"
         assert os.environ["STEP5_SHIPPED_MARKER"] == "from-code"
         assert os.environ["STEP5_SHARED_MARKER"] == "first"
+
+
+class TestProviderSelection:
+    @pytest.mark.parametrize(
+        "raw,expected",
+        [
+            ("ollama", "ollama"),
+            ("google", "google"),
+            ("  OlLaMa  ", "ollama"),
+            ("  GOOGLE ", "google"),
+            ("", "google"),
+            ("   ", "google"),
+            (None, "google"),
+        ],
+    )
+    def test_default_provider_resolution(self, monkeypatch, raw, expected):
+        if raw is None:
+            monkeypatch.delenv("DEFAULT_PROVIDER", raising=False)
+        else:
+            monkeypatch.setenv("DEFAULT_PROVIDER", raw)
+        assert resolve_provider() == expected
+
+    def test_invalid_provider_raises_clear_secret_free_error(self, monkeypatch):
+        monkeypatch.setenv("DEFAULT_PROVIDER", "secret-bad-provider")
+        with pytest.raises(ValueError, match="google, ollama") as exc_info:
+            call_vlm(_prompt())
+        assert "secret-bad-provider" not in str(exc_info.value)
+
+    def test_per_call_override_wins_over_env(self, monkeypatch, genai_stub):
+        monkeypatch.setenv("DEFAULT_PROVIDER", "google")
+        monkeypatch.setenv("OLLAMA_MODEL", "llama3.2-vision")
+        ollama_calls = []
+
+        def fake_post(url, json=None, headers=None, timeout=None):
+            ollama_calls.append(url)
+            return SimpleNamespace(
+                status_code=200,
+                json=lambda: {"message": {"content": '{"via": "ollama"}'}},
+                text="",
+            )
+
+        monkeypatch.setattr(ollama_provider.requests, "post", fake_post)
+
+        assert call_vlm(_prompt(), provider="ollama") == {"via": "ollama"}
+        assert len(ollama_calls) == 1
+        assert genai_stub["calls"] == []
+
+        monkeypatch.setenv("DEFAULT_PROVIDER", "ollama")
+        assert call_vlm(_prompt(), provider="google") == {"ok": True}
+        assert len(genai_stub["calls"]) == 1
+
+    def test_blank_ollama_model_fails_only_on_ollama_path(self, monkeypatch, genai_stub):
+        monkeypatch.delenv("OLLAMA_MODEL", raising=False)
+        monkeypatch.setenv("DEFAULT_PROVIDER", "google")
+        assert call_vlm(_prompt()) == {"ok": True}
+
+        monkeypatch.setenv("DEFAULT_PROVIDER", "ollama")
+        with pytest.raises(ValueError, match="OLLAMA_MODEL"):
+            call_vlm(_prompt())
+
+    def test_blank_gemini_key_fails_only_on_google_path(self, monkeypatch):
+        monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+        monkeypatch.setenv("DEFAULT_PROVIDER", "ollama")
+        monkeypatch.setenv("OLLAMA_MODEL", "llama3.2-vision")
+        monkeypatch.setattr(
+            ollama_provider.requests,
+            "post",
+            lambda *a, **kw: SimpleNamespace(
+                status_code=200,
+                json=lambda: {"message": {"content": '{"via": "ollama"}'}},
+                text="",
+            ),
+        )
+        assert call_vlm(_prompt()) == {"via": "ollama"}
+
+        monkeypatch.setenv("DEFAULT_PROVIDER", "google")
+        with pytest.raises(ValueError, match="GEMINI_API_KEY"):
+            call_vlm(_prompt())
+
+    def test_request_interval_default_is_shared_for_local_ollama(
+        self, monkeypatch, fake_clock, sleep_recorder
+    ):
+        monkeypatch.delenv("LLM_REQUEST_INTERVAL", raising=False)
+        monkeypatch.setenv("DEFAULT_PROVIDER", "ollama")
+        monkeypatch.setenv("OLLAMA_MODEL", "llama3.2-vision")
+        monkeypatch.setattr(
+            ollama_provider.requests,
+            "post",
+            lambda *a, **kw: SimpleNamespace(
+                status_code=200,
+                json=lambda: {"message": {"content": '{"ok": true}'}},
+                text="",
+            ),
+        )
+        call_vlm(_prompt())
+        call_vlm(_prompt())
+        assert len(sleep_recorder) == 1
+        assert sleep_recorder[0] == pytest.approx(6.0)

@@ -4,6 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import requests
 from google import genai
 from PIL import Image
 
@@ -99,7 +100,7 @@ def user_history():
 
 @pytest.fixture(autouse=True)
 def offline_safety_net(monkeypatch):
-    """Block real genai.Client creation and network connections in all tests."""
+    """Block real provider clients and network calls; isolate provider env vars."""
 
     def _forbid_genai_client(*args, **kwargs):
         raise RuntimeError("Real genai.Client use is forbidden in tests")
@@ -107,11 +108,27 @@ def offline_safety_net(monkeypatch):
     def _forbid_network(*args, **kwargs):
         raise RuntimeError("Network access is forbidden in tests")
 
+    def _forbid_http(self, method, url, *args, **kwargs):
+        raise RuntimeError("HTTP network access is forbidden in tests")
+
     monkeypatch.setattr(genai, "Client", _forbid_genai_client)
     monkeypatch.setattr(socket.socket, "connect", _forbid_network)
     monkeypatch.setattr(socket, "create_connection", _forbid_network)
+    monkeypatch.setattr(requests.Session, "request", _forbid_http)
+
+    # Isolate tests from developer environment variables.
+    monkeypatch.setenv("DEFAULT_PROVIDER", "google")
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     monkeypatch.setenv("LLM_REQUEST_INTERVAL", "0")
+    for var in (
+        "OLLAMA_HOST",
+        "OLLAMA_API_KEY",
+        "OLLAMA_MODEL",
+        "OLLAMA_TIMEOUT",
+        "OLLAMA_NUM_CTX",
+        "OLLAMA_KEEP_ALIVE",
+    ):
+        monkeypatch.delenv(var, raising=False)
 
 
 @pytest.fixture(autouse=True)
