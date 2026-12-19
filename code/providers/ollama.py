@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import math
 import os
 from urllib.parse import urlparse
 
 import requests
+from PIL import Image, UnidentifiedImageError
 
 from code.providers import (
     VLMEmptyResponse,
@@ -28,6 +30,7 @@ from code.providers.debug_log import (
 
 DEFAULT_OLLAMA_HOST = "http://localhost:11434"
 DEFAULT_OLLAMA_TIMEOUT = 120.0
+DEFAULT_OLLAMA_MAX_IMAGE_DIM = 1024
 
 _VISION_ERROR_MARKERS = (
     "does not support images",
@@ -93,8 +96,80 @@ def _ollama_keep_alive() -> str | None:
     return raw or None
 
 
+def _ollama_max_image_dim() -> int:
+    """Read OLLAMA_MAX_IMAGE_DIM; default 1024; 0 disables resizing."""
+    raw = (os.getenv("OLLAMA_MAX_IMAGE_DIM") or "").strip()
+    if not raw:
+        return DEFAULT_OLLAMA_MAX_IMAGE_DIM
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError("OLLAMA_MAX_IMAGE_DIM must be a non-negative integer.") from None
+    if value < 0:
+        raise ValueError("OLLAMA_MAX_IMAGE_DIM must be a non-negative integer.")
+    return value
+
+
+def _normalize_image_for_ollama(
+    mime_type: str, raw: bytes, max_dim: int
+) -> tuple[str, bytes, dict]:
+    """Convert RGBA/oversized images to RGB JPEG within ``max_dim``.
+
+    Non-image payloads (e.g. unit-test stubs) pass through unchanged.
+    """
+    if max_dim <= 0:
+        return mime_type, raw, {"resized": False}
+
+    try:
+        with Image.open(io.BytesIO(raw)) as image:
+            orig_size = image.size
+            orig_mode = image.mode
+            orig_format = image.format
+            needs_resize = max(orig_size) > max_dim
+            needs_convert = orig_mode != "RGB"
+            if not needs_resize and not needs_convert and orig_format in ("JPEG", "PNG", "WEBP"):
+                return (
+                    mime_type,
+                    raw,
+                    {"resized": False, "orig_size": list(orig_size), "orig_mode": orig_mode},
+                )
+
+            if orig_mode in ("RGBA", "LA") or (
+                orig_mode == "P" and "transparency" in image.info
+            ):
+                rgba = image.convert("RGBA")
+                background = Image.new("RGB", rgba.size, (255, 255, 255))
+                background.paste(rgba, mask=rgba.split()[-1])
+                working = background
+            elif orig_mode != "RGB":
+                working = image.convert("RGB")
+            else:
+                working = image.copy()
+
+            if needs_resize:
+                working.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+
+            buffer = io.BytesIO()
+            working.save(buffer, format="JPEG", quality=90, optimize=True)
+            out_bytes = buffer.getvalue()
+            return (
+                "image/jpeg",
+                out_bytes,
+                {
+                    "resized": needs_resize,
+                    "converted_rgb": needs_convert,
+                    "orig_size": list(orig_size),
+                    "sent_size": list(working.size),
+                    "orig_mode": orig_mode,
+                    "orig_format": orig_format,
+                },
+            )
+    except (UnidentifiedImageError, OSError):
+        return mime_type, raw, {"resized": False}
+
+
 def _build_messages(
-    system_prompt: str, user_content: list[dict]
+    system_prompt: str, user_content: list[dict], *, max_image_dim: int = 0
 ) -> tuple[list[dict], list[dict]]:
     """Map provider-neutral content blocks to Ollama chat messages.
 
@@ -111,7 +186,10 @@ def _build_messages(
             pending_texts.append(block["text"])
         elif block_type == "image_url":
             mime_type, raw = parse_data_url(block["image_url"]["url"])
-            encoded = base64.b64encode(raw).decode("ascii")
+            sent_mime, sent_raw, img_meta = _normalize_image_for_ollama(
+                mime_type, raw, max_image_dim
+            )
+            encoded = base64.b64encode(sent_raw).decode("ascii")
             label = ""
             if pending_texts:
                 label = pending_texts.pop()
@@ -121,11 +199,13 @@ def _build_messages(
                     log_messages.append({"role": "user", "content": joined})
                     pending_texts = []
             messages.append({"role": "user", "content": label, "images": [encoded]})
+            log_entry = summarize_image_bytes(sent_mime, sent_raw, b64_len=len(encoded))
+            log_entry.update(img_meta)
             log_messages.append(
                 {
                     "role": "user",
                     "content": label,
-                    "images": [summarize_image_bytes(mime_type, raw, b64_len=len(encoded))],
+                    "images": [log_entry],
                 }
             )
         else:
@@ -201,8 +281,13 @@ def _metadata_summary(data: dict) -> dict:
 
 
 def _empty_response_message(meta: dict, max_output_tokens: int, num_ctx: int | None) -> str:
+    prefix = (
+        "Ollama aborted generation prematurely"
+        if meta.get("done") is False
+        else "Ollama returned an empty response"
+    )
     return (
-        "Ollama returned an empty response "
+        f"{prefix} "
         f"(done={meta.get('done')!r}, done_reason={meta.get('done_reason')!r}, "
         f"prompt_eval_count={meta.get('prompt_eval_count')!r}, "
         f"prompt_eval_cached_count={meta.get('prompt_eval_cached_count')!r}, "
@@ -249,6 +334,7 @@ def call(
         timeout = _ollama_timeout()
         num_ctx = _ollama_num_ctx()
         keep_alive = _ollama_keep_alive()
+        max_image_dim = _ollama_max_image_dim()
         response_schema = resolve_response_schema(prompt)
 
         options: dict = {
@@ -259,7 +345,9 @@ def call(
             options["num_ctx"] = num_ctx
 
         messages, log_messages = _build_messages(
-            prompt["system_prompt"], prompt["user_content"]
+            prompt["system_prompt"],
+            prompt["user_content"],
+            max_image_dim=max_image_dim,
         )
         payload: dict = {
             "model": model,
@@ -284,6 +372,7 @@ def call(
             "stream": False,
             "options": options,
             "keep_alive": keep_alive,
+            "max_image_dim": max_image_dim,
             "headers": sanitize_headers(headers),
             "messages": log_messages,
             "response_schema": summarize_schema(response_schema),
@@ -341,6 +430,11 @@ def call(
         message = data.get("message")
         content = message.get("content") if isinstance(message, dict) else None
         response_log["raw_content"] = content
+
+        if data.get("done") is False:
+            raise VLMEmptyResponse(
+                _empty_response_message(meta, max_output_tokens, num_ctx)
+            )
 
         if not isinstance(content, str) or not content.strip():
             raise VLMEmptyResponse(_empty_response_message(meta, max_output_tokens, num_ctx))

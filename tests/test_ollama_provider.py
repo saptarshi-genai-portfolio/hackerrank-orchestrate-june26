@@ -272,3 +272,69 @@ class TestOllamaErrorsAndSecrets:
         monkeypatch.setenv("OLLAMA_NUM_CTX", "-1")
         with pytest.raises(ValueError, match="OLLAMA_NUM_CTX"):
             call_vlm(_prompt())
+
+        monkeypatch.delenv("OLLAMA_NUM_CTX", raising=False)
+        monkeypatch.setenv("OLLAMA_MAX_IMAGE_DIM", "-10")
+        with pytest.raises(ValueError, match="OLLAMA_MAX_IMAGE_DIM"):
+            call_vlm(_prompt())
+
+    def test_aborted_done_false_raises_clear_error(self, monkeypatch, ollama_env):
+        _install_requests_stub(
+            monkeypatch,
+            _FakeResponse(
+                json_data={
+                    "done": False,
+                    "done_reason": None,
+                    "message": {"role": "assistant", "content": ""},
+                }
+            ),
+        )
+        with pytest.raises(VLMEmptyResponse, match="aborted generation prematurely"):
+            call_vlm(_prompt())
+
+    def test_oversized_rgba_png_is_resized_to_rgb_jpeg(self, monkeypatch, ollama_env):
+        import io
+        from PIL import Image
+
+        img = Image.new("RGBA", (2000, 1500), (10, 120, 220, 180))
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+        calls = _install_requests_stub(
+            monkeypatch, _FakeResponse(json_data={"message": {"content": '{"ok": true}'}})
+        )
+        user_content = [
+            {"type": "text", "text": "Image [img_1]:"},
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+        ]
+        call_vlm(_prompt(user_content=user_content))
+
+        sent_b64 = calls[0]["json"]["messages"][1]["images"][0]
+        sent_bytes = base64.b64decode(sent_b64)
+        with Image.open(io.BytesIO(sent_bytes)) as sent_img:
+            assert sent_img.format == "JPEG"
+            assert sent_img.mode == "RGB"
+            assert max(sent_img.size) == 1024
+
+    def test_max_image_dim_zero_disables_resize(self, monkeypatch, ollama_env):
+        import io
+        from PIL import Image
+
+        monkeypatch.setenv("OLLAMA_MAX_IMAGE_DIM", "0")
+        img = Image.new("RGBA", (1200, 900), (10, 20, 30, 255))
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        raw = buf.getvalue()
+        b64 = base64.b64encode(raw).decode("ascii")
+
+        calls = _install_requests_stub(
+            monkeypatch, _FakeResponse(json_data={"message": {"content": '{"ok": true}'}})
+        )
+        user_content = [
+            {"type": "text", "text": "Image [img_1]:"},
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+        ]
+        call_vlm(_prompt(user_content=user_content))
+
+        assert calls[0]["json"]["messages"][1]["images"][0] == b64

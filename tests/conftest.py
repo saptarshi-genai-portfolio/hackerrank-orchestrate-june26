@@ -129,6 +129,7 @@ def offline_safety_net(monkeypatch, tmp_path):
         "OLLAMA_TIMEOUT",
         "OLLAMA_NUM_CTX",
         "OLLAMA_KEEP_ALIVE",
+        "OLLAMA_MAX_IMAGE_DIM",
     ):
         monkeypatch.delenv(var, raising=False)
 
