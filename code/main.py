@@ -24,12 +24,58 @@ if __package__ in {None, ""}:
 
 import pandas as pd
 
-from code.orchestrator import review_claim
+from code.orchestrator import _lookup_cached_vlm, review_claim
 from code.paths import CLAIMS_CSV, EVIDENCE_REQUIREMENTS_CSV, USER_HISTORY_CSV
 from code.record_processor import OUTPUT_COLUMNS
 
 
 DEBUG_DIR = Path("debug")
+
+
+def _cache_path_for(out_path: Path) -> Path:
+    return DEBUG_DIR / f"{out_path.stem}_vlm_responses.jsonl"
+
+
+def _append_vlm_cache_row(cache_path: Path, user_id, vlm_response) -> None:
+    """Append one VLM response row to the JSONL cache and flush immediately."""
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    debug_row = {
+        "user_id": user_id,
+        "vlm_response": vlm_response,
+    }
+    with cache_path.open("a", encoding="utf-8", newline="\n") as handle:
+        handle.write(json.dumps(debug_row, ensure_ascii=False) + "\n")
+        handle.flush()
+
+
+def _write_csv_from_cache(
+    records: list[dict],
+    evidence_requirements,
+    cache_path: Path,
+    out_path: Path,
+) -> None:
+    """Load the persisted JSONL cache and generate the output CSV from it."""
+    cache = _load_vlm_cache(cache_path) if cache_path.exists() else {}
+    print(f"[csv] Loaded {len(cache)} cached VLM response(s) from {cache_path}")
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    print(f"[csv] Writing {len(records)} row(s) to {out_path}")
+    with out_path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(
+            handle,
+            fieldnames=OUTPUT_COLUMNS,
+            quoting=csv.QUOTE_ALL,
+        )
+        writer.writeheader()
+        print(f"[csv] Wrote header ({len(OUTPUT_COLUMNS)} columns)")
+        for idx, record in enumerate(records, start=1):
+            result = review_claim(record, evidence_requirements, vlm_cache=cache)
+            row_out = {column: result.get(column, "") for column in OUTPUT_COLUMNS}
+            writer.writerow(row_out)
+            print(
+                f"[csv] ({idx}/{len(records)}) Wrote row for user_id={result.get('user_id')!r}"
+            )
+    print(f"[csv] Finished writing CSV: {out_path}")
 
 
 def _load_vlm_cache(cache_path: Path) -> dict:
@@ -83,16 +129,27 @@ def main():
         help="Force live VLM calls (explicit opposite of --cached).",
     )
     parser.add_argument(
+        "--resume",
+        action="store_true",
+        help=(
+            "Resume from existing debug/{out_stem}_vlm_responses.jsonl if present, "
+            "skipping already-cached user_id values and appending new responses."
+        ),
+    )
+    parser.add_argument(
         "--users",
         default=None,
         help="Optional comma-separated list of user_id values to run (e.g. user_003,user_001).",
     )
     
     args = parser.parse_args()
+    if args.cached and args.resume:
+        raise ValueError("Cannot combine --cached and --resume.")
 
     print(f"[init] Claims CSV: {args.claims}")
     print(f"[init] Output CSV: {args.out}")
     print(f"[init] Cached mode: {args.cached}")
+    print(f"[init] Resume mode: {args.resume}")
 
     claims_data = pd.read_csv(args.claims)
     user_history_data = pd.read_csv(USER_HISTORY_CSV)
@@ -135,68 +192,62 @@ def main():
         print(f"[init] Filtered records by --users: {len(records)}")
 
     out_path = Path(args.out)
-    vlm_cache = None
+    cache_path = _cache_path_for(out_path)
+    vlm_cache: dict = {}
+
     if args.cached:
-        cache_path = DEBUG_DIR / f"{out_path.stem}_vlm_responses.jsonl"
         print(f"[cache] Loading cached VLM responses from {cache_path}")
         vlm_cache = _load_vlm_cache(cache_path)
         print(f"[cache] Loaded {len(vlm_cache)} cached VLM response(s)")
-
-    results = []
-    total = len(records)
-    print(f"[process] Starting claim review for {total} record(s) (cached={args.cached})")
-
-    for idx, record in enumerate(records, start=1):
-        user_id = record.get("user_id")
-        claim_object = record.get("claim_object")
-        print(
-            f"[process] ({idx}/{total}) Reviewing user_id={user_id!r} "
-            f"claim_object={claim_object!r}"
-        )
-        result = review_claim(record, evidence_requirements, vlm_cache=vlm_cache)
-        results.append(result)
-        print(
-            f"[process] ({idx}/{total}) Done user_id={result.get('user_id')!r} "
-            f"valid_images={len(result.get('valid_images', []) or [])} "
-            f"evidence_standard_met={result.get('evidence_standard_met')!r}"
-        )
-
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    print(f"[csv] Writing {len(results)} row(s) to {out_path}")
-    with out_path.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(
-            handle,
-            fieldnames=OUTPUT_COLUMNS,
-            quoting=csv.QUOTE_ALL,
-        )
-        writer.writeheader()
-        print(f"[csv] Wrote header ({len(OUTPUT_COLUMNS)} columns)")
-        for idx, result in enumerate(results, start=1):
-            row_out = {column: result.get(column, "") for column in OUTPUT_COLUMNS}
-            writer.writerow(row_out)
-            print(
-                f"[csv] ({idx}/{len(results)}) Wrote row for user_id={result.get('user_id')!r}"
-            )
-    print(f"[csv] Finished writing CSV: {out_path}")
+    elif args.resume:
+        if cache_path.exists():
+            print(f"[resume] Loading existing cache from {cache_path}")
+            vlm_cache = _load_vlm_cache(cache_path)
+            print(f"[resume] Found {len(vlm_cache)} cached VLM response(s)")
+        else:
+            print(f"[resume] No existing cache at {cache_path}; starting fresh")
+    else:
+        if cache_path.exists():
+            cache_path.unlink()
 
     if not args.cached:
-        DEBUG_DIR.mkdir(parents=True, exist_ok=True)
-        sidecar_path = DEBUG_DIR / f"{out_path.stem}_vlm_responses.jsonl"
-        print(f"[jsonl] Writing {len(results)} VLM response row(s) to {sidecar_path}")
-        with sidecar_path.open("w", encoding="utf-8") as handle:
-            for idx, result in enumerate(results, start=1):
-                debug_row = {
-                    "user_id": result.get("user_id"),
-                    "vlm_response": result.get("vlm_response"),
-                }
-                handle.write(json.dumps(debug_row, ensure_ascii=False) + "\n")
+        total = len(records)
+        print(
+            f"[process] Starting claim review for {total} record(s) "
+            f"(resume={args.resume})"
+        )
+        for idx, record in enumerate(records, start=1):
+            user_id = record.get("user_id")
+            claim_object = record.get("claim_object")
+            if args.resume and _lookup_cached_vlm(vlm_cache, user_id) is not None:
                 print(
-                    f"[jsonl] ({idx}/{len(results)}) Wrote VLM response for "
-                    f"user_id={result.get('user_id')!r}"
+                    f"[resume] ({idx}/{total}) Skipping cached user_id={user_id!r}"
                 )
-        print(f"[jsonl] Finished writing JSONL: {sidecar_path}")
+                continue
+
+            print(
+                f"[process] ({idx}/{total}) Reviewing user_id={user_id!r} "
+                f"claim_object={claim_object!r}"
+            )
+            result = review_claim(record, evidence_requirements, vlm_cache=None)
+            vlm_response = result.get("vlm_response")
+            if vlm_response is not None:
+                _append_vlm_cache_row(cache_path, result.get("user_id"), vlm_response)
+                vlm_cache[result.get("user_id")] = vlm_response
+                print(
+                    f"[jsonl] ({idx}/{total}) Appended VLM response for "
+                    f"user_id={result.get('user_id')!r} to {cache_path}"
+                )
+            print(
+                f"[process] ({idx}/{total}) Done user_id={result.get('user_id')!r} "
+                f"valid_images={len(result.get('valid_images', []) or [])} "
+                f"evidence_standard_met={result.get('evidence_standard_met')!r}"
+            )
     else:
-        print("[jsonl] Skipping JSONL sidecar write because --cached was passed")
+        print("[jsonl] Skipping live VLM calls and cache writes because --cached was passed")
+
+    # Always generate the CSV from the persisted JSONL cache once the loop succeeds.
+    _write_csv_from_cache(records, evidence_requirements, cache_path, out_path)
 
 
 if __name__ == "__main__":

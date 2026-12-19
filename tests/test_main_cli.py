@@ -98,7 +98,7 @@ class TestMainCli:
         calls = []
 
         def fake_review_claim(record, evidence_requirements, *, vlm_cache=None):
-            calls.append((record["user_id"], len(evidence_requirements)))
+            calls.append((record["user_id"], len(evidence_requirements), vlm_cache is not None))
             return _stub_result(record)
 
         monkeypatch.chdir(tmp_path)
@@ -111,7 +111,8 @@ class TestMainCli:
 
         main_module.main()
 
-        assert len(calls) == 1
+        # 1 live call (writes cache) + 1 cache-backed CSV render pass.
+        assert calls == [("u1", 1, False), ("u1", 1, True)]
         assert out_path.exists()
 
         with out_path.open(newline="", encoding="utf-8") as handle:
@@ -233,7 +234,7 @@ class TestMainCli:
         calls = []
 
         def fake_review_claim(record, evidence_requirements, *, vlm_cache=None):
-            calls.append(record["user_id"])
+            calls.append((record["user_id"], vlm_cache is not None))
             return _stub_result(record)
 
         monkeypatch.chdir(tmp_path)
@@ -248,7 +249,12 @@ class TestMainCli:
 
         main_module.main()
 
-        assert calls == ["user_001", "user_003"]
+        assert calls == [
+            ("user_001", False),
+            ("user_003", False),
+            ("user_001", True),
+            ("user_003", True),
+        ]
         with out_path.open(newline="", encoding="utf-8") as handle:
             rows = list(csv.DictReader(handle))
         assert [r["user_id"] for r in rows] == ["user_001", "user_003"]
@@ -269,4 +275,207 @@ class TestMainCli:
             ["main.py", "--claims", str(claims), "--out", str(out_path), "--users= , "],
         )
         with pytest.raises(ValueError, match="non-empty user_id"):
+            main_module.main()
+
+
+def _write_multi_inputs(tmp_path, user_ids):
+    claims = tmp_path / "claims.csv"
+    history = tmp_path / "user_history.csv"
+    requirements = tmp_path / "evidence_requirements.csv"
+
+    pd.DataFrame(
+        [
+            {
+                "user_id": uid,
+                "image_paths": f"{uid}.jpg",
+                "user_claim": f"claim {uid}",
+                "claim_object": "car",
+            }
+            for uid in user_ids
+        ]
+    ).to_csv(claims, index=False)
+    pd.DataFrame(
+        [
+            {
+                "user_id": uid,
+                "past_claim_count": 0,
+                "rejected_claim": 0,
+                "last_90_days_claim_count": 0,
+                "history_flags": "none",
+            }
+            for uid in user_ids
+        ]
+    ).to_csv(history, index=False)
+    pd.DataFrame(
+        [
+            {
+                "requirement_id": "REQ_GENERAL_OBJECT_PART",
+                "claim_object": "all",
+                "issue_type": "any",
+                "object_part": "any",
+                "requires_clear_object": True,
+                "requires_clear_damage": True,
+                "requires_closeup_damage": False,
+                "requires_context_view": False,
+                "requires_multi_angle": False,
+                "requires_scale_reference": False,
+                "requires_non_screenshot": True,
+                "severity_min": "low",
+                "notes": "test",
+            }
+        ]
+    ).to_csv(requirements, index=False)
+    return claims, history, requirements
+
+
+class TestIncrementalCacheAndResume:
+    def test_cache_appended_incrementally_and_no_csv_on_failure(self, monkeypatch, tmp_path):
+        import pytest
+        import code.main as main_module
+
+        claims, history, requirements = _write_multi_inputs(tmp_path, ["u1", "u2"])
+        out_path = tmp_path / "run.csv"
+
+        def fake_review_claim(record, evidence_requirements, *, vlm_cache=None):
+            if record["user_id"] == "u2":
+                raise RuntimeError("boom on u2")
+            result = _stub_result(record)
+            result["vlm_response"] = {"step": "u1"}
+            return result
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(main_module, "USER_HISTORY_CSV", history)
+        monkeypatch.setattr(main_module, "EVIDENCE_REQUIREMENTS_CSV", requirements)
+        monkeypatch.setattr(main_module, "review_claim", fake_review_claim)
+        monkeypatch.setattr(
+            sys, "argv", ["main.py", "--claims", str(claims), "--out", str(out_path)]
+        )
+
+        with pytest.raises(RuntimeError, match="boom on u2"):
+            main_module.main()
+
+        # Cache persisted row 1 immediately; CSV is NOT written on failure.
+        sidecar = tmp_path / "debug" / "run_vlm_responses.jsonl"
+        assert sidecar.exists()
+        rows = [json.loads(line) for line in sidecar.read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert rows == [{"user_id": "u1", "vlm_response": {"step": "u1"}}]
+        assert not out_path.exists()
+
+    def test_resume_skips_cached_users_and_builds_csv_from_cache(self, monkeypatch, tmp_path):
+        import code.main as main_module
+
+        claims, history, requirements = _write_multi_inputs(tmp_path, ["u1", "u2"])
+        out_path = tmp_path / "run.csv"
+        sidecar = tmp_path / "debug" / "run_vlm_responses.jsonl"
+        sidecar.parent.mkdir(parents=True, exist_ok=True)
+        sidecar.write_text(
+            json.dumps({"user_id": "u1", "vlm_response": {"from": "cache"}}) + "\n",
+            encoding="utf-8",
+        )
+
+        live_calls = []
+        cached_calls = []
+
+        def fake_review_claim(record, evidence_requirements, *, vlm_cache=None):
+            if vlm_cache is None:
+                live_calls.append(record["user_id"])
+                res = _stub_result(record)
+                res["vlm_response"] = {"from": "live"}
+                return res
+            cached_calls.append((record["user_id"], vlm_cache.get(record["user_id"])))
+            res = _stub_result(record)
+            res["claim_status_justification"] = str(vlm_cache.get(record["user_id"]))
+            return res
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(main_module, "USER_HISTORY_CSV", history)
+        monkeypatch.setattr(main_module, "EVIDENCE_REQUIREMENTS_CSV", requirements)
+        monkeypatch.setattr(main_module, "review_claim", fake_review_claim)
+        monkeypatch.setattr(
+            sys, "argv", ["main.py", "--claims", str(claims), "--out", str(out_path), "--resume"]
+        )
+
+        main_module.main()
+
+        assert live_calls == ["u2"]
+        assert cached_calls == [
+            ("u1", {"from": "cache"}),
+            ("u2", {"from": "live"}),
+        ]
+        cache_rows = [json.loads(line) for line in sidecar.read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert cache_rows == [
+            {"user_id": "u1", "vlm_response": {"from": "cache"}},
+            {"user_id": "u2", "vlm_response": {"from": "live"}},
+        ]
+        with out_path.open(newline="", encoding="utf-8") as handle:
+            csv_rows = list(csv.DictReader(handle))
+        assert [r["user_id"] for r in csv_rows] == ["u1", "u2"]
+        assert csv_rows[0]["claim_status_justification"] == "{'from': 'cache'}"
+        assert csv_rows[1]["claim_status_justification"] == "{'from': 'live'}"
+
+    def test_resume_without_existing_cache_starts_fresh(self, monkeypatch, tmp_path):
+        import code.main as main_module
+
+        claims, history, requirements = _write_multi_inputs(tmp_path, ["u1"])
+        out_path = tmp_path / "fresh.csv"
+
+        def fake_review_claim(record, evidence_requirements, *, vlm_cache=None):
+            return _stub_result(record)
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(main_module, "USER_HISTORY_CSV", history)
+        monkeypatch.setattr(main_module, "EVIDENCE_REQUIREMENTS_CSV", requirements)
+        monkeypatch.setattr(main_module, "review_claim", fake_review_claim)
+        monkeypatch.setattr(
+            sys, "argv", ["main.py", "--claims", str(claims), "--out", str(out_path), "--resume"]
+        )
+
+        main_module.main()
+        assert (tmp_path / "debug" / "fresh_vlm_responses.jsonl").exists()
+        assert out_path.exists()
+
+    def test_fallback_row_not_written_as_null_in_cache(self, monkeypatch, tmp_path):
+        import code.main as main_module
+
+        claims, history, requirements = _write_multi_inputs(tmp_path, ["u1"])
+        out_path = tmp_path / "fb.csv"
+
+        def fake_review_claim(record, evidence_requirements, *, vlm_cache=None):
+            res = _stub_result(record)
+            res.pop("vlm_response", None)
+            return res
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(main_module, "USER_HISTORY_CSV", history)
+        monkeypatch.setattr(main_module, "EVIDENCE_REQUIREMENTS_CSV", requirements)
+        monkeypatch.setattr(main_module, "review_claim", fake_review_claim)
+        monkeypatch.setattr(
+            sys, "argv", ["main.py", "--claims", str(claims), "--out", str(out_path)]
+        )
+
+        main_module.main()
+        assert not (tmp_path / "debug" / "fb_vlm_responses.jsonl").exists()
+        assert out_path.exists()
+
+    def test_cached_and_resume_conflict_raises(self, monkeypatch):
+        import pytest
+        import code.main as main_module
+
+        monkeypatch.setattr(sys, "argv", ["main.py", "--cached", "--resume"])
+        with pytest.raises(ValueError, match="Cannot combine --cached and --resume"):
+            main_module.main()
+
+    def test_cached_mode_raises_when_cache_missing(self, monkeypatch, tmp_path):
+        import pytest
+        import code.main as main_module
+
+        claims, history, requirements = _write_multi_inputs(tmp_path, ["u1"])
+        out_path = tmp_path / "missing.csv"
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(main_module, "USER_HISTORY_CSV", history)
+        monkeypatch.setattr(main_module, "EVIDENCE_REQUIREMENTS_CSV", requirements)
+        monkeypatch.setattr(
+            sys, "argv", ["main.py", "--claims", str(claims), "--out", str(out_path), "--cached"]
+        )
+        with pytest.raises(FileNotFoundError):
             main_module.main()
