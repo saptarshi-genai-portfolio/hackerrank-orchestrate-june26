@@ -156,17 +156,20 @@ def derive_history_risk_flags(record) -> list[str]:
         past is not None
         and past > 0
         and rejected is not None
+        and rejected >= 2
         and rejected / past >= 0.30
         and "user_history_risk" not in flags
     ):
         flags.append("user_history_risk")
-    if (
-        isinstance(history_flags, str)
-        and history_flags.strip()
-        and history_flags.strip().lower() != "none"
-        and "user_history_risk" not in flags
-    ):
-        flags.append("user_history_risk")
+    for raw_flag in _string_list(history_flags):
+        token = _normalize_token(raw_flag)
+        if not token or token == "none":
+            continue
+        if token == "manual_review_required":
+            if "manual_review_required" not in flags:
+                flags.append("manual_review_required")
+        elif "user_history_risk" not in flags:
+            flags.append("user_history_risk")
     return flags
 
 
@@ -313,6 +316,23 @@ def apply_guardrails(record) -> dict:
         ):
             flags.append("wrong_object_part")
             flags.append("manual_review_required")
+    elif claim_status == "contradicted":
+        if (
+            (
+                issue_type not in ("none", "unknown")
+                and claimed_issue != "unknown"
+                and issue_type != claimed_issue
+            )
+            or "wrong_object" in flags
+        ):
+            flags.append("claim_mismatch")
+            flags.append("manual_review_required")
+    elif (
+        claim_status == "not_enough_information"
+        and issue_type == "unknown"
+        and any(f in flags for f in ("wrong_angle", "cropped_or_obstructed"))
+    ):
+        flags.append("damage_not_visible")
 
     if any(
         flag in flags

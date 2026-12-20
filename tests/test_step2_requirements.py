@@ -65,3 +65,9 @@ class TestFilterRequirements:
         got = ids(rows)
         assert all(r["claim_object"] == "all" for r in rows)
         assert "REQ_GENERAL_OBJECT_PART" in got
+
+    def test_multi_image_car_includes_identity_requirement(self, requirements_df):
+        single = ids(filter_requirements(requirements_df, "car", "scratch", "front_bumper", "a.jpg"))
+        multi = ids(filter_requirements(requirements_df, "car", "scratch", "front_bumper", "a.jpg;b.jpg"))
+        assert "REQ_CAR_IDENTITY_OR_SIDE" not in single
+        assert "REQ_CAR_IDENTITY_OR_SIDE" in multi

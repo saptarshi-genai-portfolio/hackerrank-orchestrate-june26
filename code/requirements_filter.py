@@ -37,6 +37,8 @@ def map_issue_family(claim_object, claimed_issue_type, claimed_object_part, imag
         families.add("multi_image")
 
     if claim_object == "car":
+        if "multi_image" in families:
+            families.add("car_identity")
         # A body-panel crack stays a body-panel case; glass/lights/mirrors get
         # the component rule. An unknown part falls back to the issue wording.
         if claimed_issue_type in {"dent", "scratch"} or claimed_object_part in _CAR_BODY_PARTS:

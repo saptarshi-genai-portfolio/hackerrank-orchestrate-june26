@@ -142,6 +142,48 @@ class TestNormalization:
             }
         ) == []
         assert derive_history_risk_flags({}) == []
+        # Single rejection out of 3 should not trigger user_history_risk.
+        assert derive_history_risk_flags(
+            {"past_claim_count": 3, "rejected_claim": 1, "last_90_days_claim_count": 1, "history_flags": "none"}
+        ) == []
+        # manual_review_required passes through instead of becoming user_history_risk.
+        assert derive_history_risk_flags(
+            {"past_claim_count": 1, "rejected_claim": 0, "last_90_days_claim_count": 1, "history_flags": "manual_review_required"}
+        ) == ["manual_review_required"]
+
+    def test_contradicted_with_different_issue_or_wrong_object_adds_claim_mismatch(self):
+        diff_issue = apply_guardrails(
+            _record(
+                _response(claim_status="contradicted", issue_type="dent", severity="low"),
+                claimed_issue_type="scratch",
+            )
+        )
+        assert "claim_mismatch" in _flags(diff_issue)
+        assert "manual_review_required" in _flags(diff_issue)
+
+        wrong_obj = apply_guardrails(
+            _record(
+                _response(claim_status="contradicted", issue_type="none", severity="none", risk_flags=["wrong_object"]),
+                claimed_issue_type="scratch",
+            )
+        )
+        assert "claim_mismatch" in _flags(wrong_obj)
+        assert "manual_review_required" in _flags(wrong_obj)
+
+    def test_nei_with_wrong_angle_and_unknown_adds_damage_not_visible(self):
+        result = apply_guardrails(
+            _record(
+                _response(
+                    evidence_standard_met=False,
+                    claim_status="not_enough_information",
+                    issue_type="unknown",
+                    severity="unknown",
+                    supporting_image_ids=[],
+                    risk_flags=["wrong_angle"],
+                )
+            )
+        )
+        assert "damage_not_visible" in _flags(result)
 
 
 class TestModelDecisions:
@@ -194,7 +236,8 @@ class TestModelDecisions:
         assert result["evidence_standard_met"] is True
         assert result["claim_status"] == "contradicted"
         assert "wrong_object" in _flags(result)
-        assert "manual_review_required" not in _flags(result)
+        assert "claim_mismatch" in _flags(result)
+        assert "manual_review_required" in _flags(result)
 
     def test_blurry_image_claim_is_not_enough_information(self):
         result = apply_guardrails(
