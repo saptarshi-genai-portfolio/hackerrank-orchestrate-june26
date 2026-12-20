@@ -111,6 +111,15 @@ ALL_OBJECT_PARTS: tuple[str, ...] = tuple(
     dict.fromkeys(part for parts in ALLOWED_OBJECT_PARTS.values() for part in parts)
 )
 
+# Single source of truth for user-history context fields passed through the pipeline.
+USER_HISTORY_FIELDS: tuple[str, ...] = (
+    "past_claim_count",
+    "rejected_claim",
+    "last_90_days_claim_count",
+    "history_flags",
+    "history_summary",
+)
+
 
 class ImageObservation(BaseModel):
     """Factual observations for one submitted image."""

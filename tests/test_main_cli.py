@@ -479,3 +479,83 @@ class TestIncrementalCacheAndResume:
         )
         with pytest.raises(FileNotFoundError):
             main_module.main()
+
+    def test_main_preserves_user_history_fields(self, monkeypatch, tmp_path):
+        import code.main as main_module
+        from code.schemas import USER_HISTORY_FIELDS
+
+        claims = tmp_path / "claims.csv"
+        history = tmp_path / "user_history.csv"
+        requirements = tmp_path / "evidence_requirements.csv"
+        out_path = tmp_path / "hist.csv"
+
+        pd.DataFrame(
+            [
+                {
+                    "user_id": "u1",
+                    "image_paths": "u1.jpg",
+                    "user_claim": "claim u1",
+                    "claim_object": "car",
+                }
+            ]
+        ).to_csv(claims, index=False)
+        pd.DataFrame(
+            [
+                {
+                    "user_id": "u1",
+                    "past_claim_count": 5,
+                    "accept_claim": 2,
+                    "manual_review_claim": 1,
+                    "rejected_claim": 2,
+                    "last_90_days_claim_count": 3,
+                    "history_flags": "prior_dispute",
+                    "history_summary": "Frequent prior claims with disputes.",
+                }
+            ]
+        ).to_csv(history, index=False)
+        pd.DataFrame(
+            [
+                {
+                    "requirement_id": "REQ_GENERAL_OBJECT_PART",
+                    "claim_object": "all",
+                    "issue_type": "any",
+                    "object_part": "any",
+                    "requires_clear_object": True,
+                    "requires_clear_damage": True,
+                    "requires_closeup_damage": False,
+                    "requires_context_view": False,
+                    "requires_multi_angle": False,
+                    "requires_scale_reference": False,
+                    "requires_non_screenshot": True,
+                    "severity_min": "low",
+                    "notes": "test",
+                }
+            ]
+        ).to_csv(requirements, index=False)
+
+        seen_records = []
+
+        def fake_review_claim(record, evidence_requirements, *, vlm_cache=None):
+            if vlm_cache is None:
+                seen_records.append(dict(record))
+            return _stub_result(record)
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(main_module, "USER_HISTORY_CSV", history)
+        monkeypatch.setattr(main_module, "EVIDENCE_REQUIREMENTS_CSV", requirements)
+        monkeypatch.setattr(main_module, "review_claim", fake_review_claim)
+        monkeypatch.setattr(
+            sys, "argv", ["main.py", "--claims", str(claims), "--out", str(out_path)]
+        )
+
+        main_module.main()
+
+        assert len(seen_records) == 1
+        rec = seen_records[0]
+        for field in USER_HISTORY_FIELDS:
+            assert field in rec
+        assert rec["past_claim_count"] == 5
+        assert rec["rejected_claim"] == 2
+        assert rec["last_90_days_claim_count"] == 3
+        assert rec["history_flags"] == "prior_dispute"
+        assert rec["history_summary"] == "Frequent prior claims with disputes."

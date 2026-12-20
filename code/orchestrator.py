@@ -3,15 +3,8 @@
 from code.guardrails import apply_guardrails
 from code.prompt_builder import build_review_prompt
 from code.record_processor import DATASET_ROOT, process_record
+from code.schemas import USER_HISTORY_FIELDS
 from code.vlm_client import call_vlm
-
-
-_HISTORY_FIELDS = (
-    "past_claim_count",
-    "rejected_claim",
-    "last_90_days_claim_count",
-    "history_flags",
-)
 
 
 def _lookup_cached_vlm(vlm_cache, user_id):
@@ -55,7 +48,7 @@ def review_claim(
         return record
 
     if user_history is None:
-        user_history = {field: row.get(field) for field in _HISTORY_FIELDS}
+        user_history = {field: row.get(field) for field in USER_HISTORY_FIELDS}
 
     if vlm_cache is not None:
         cached = _lookup_cached_vlm(vlm_cache, record.get("user_id"))

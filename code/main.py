@@ -27,6 +27,7 @@ import pandas as pd
 from code.orchestrator import _lookup_cached_vlm, review_claim
 from code.paths import CLAIMS_CSV, EVIDENCE_REQUIREMENTS_CSV, USER_HISTORY_CSV
 from code.record_processor import OUTPUT_COLUMNS
+from code.schemas import USER_HISTORY_FIELDS
 
 
 DEBUG_DIR = Path("debug")
@@ -170,7 +171,7 @@ def main():
     records = claims_joined.to_dict(orient="records")
     print(f"[init] Joined records: {len(records)}")
 
-    keep = {"user_id", "image_paths", "user_claim", "claim_object"}
+    keep = {"user_id", "image_paths", "user_claim", "claim_object", *USER_HISTORY_FIELDS}
     records = [{k: v for k, v in item.items() if k in keep} for item in records]
 
     if args.users is not None:

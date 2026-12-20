@@ -93,6 +93,7 @@ def user_history():
         "rejected_claim": 1,
         "last_90_days_claim_count": 2,
         "history_flags": "none",
+        "history_summary": "Mostly accepted prior claims.",
     }
 
 
@@ -130,6 +131,7 @@ def offline_safety_net(monkeypatch, tmp_path):
         "OLLAMA_NUM_CTX",
         "OLLAMA_KEEP_ALIVE",
         "OLLAMA_MAX_IMAGE_DIM",
+        "OLLAMA_REPEAT_PENALTY",
     ):
         monkeypatch.delenv(var, raising=False)
 

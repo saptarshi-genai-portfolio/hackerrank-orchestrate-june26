@@ -97,11 +97,16 @@ class TestOllamaCallMapping:
         payload = call["json"]
         assert payload["model"] == "llama3.2-vision"
         assert payload["stream"] is False
-        assert payload["format"] == schema
+        assert payload["format"] is not schema
+        assert payload["format"]["properties"]["risk_flags"]["maxItems"] == len(
+            schema["properties"]["risk_flags"]["items"]["enum"]
+        )
+        assert payload["format"]["properties"]["risk_flags"]["uniqueItems"] is True
         assert payload["keep_alive"] == "5m"
         assert payload["options"] == {
             "temperature": 0,
             "num_predict": 256,
+            "repeat_penalty": 1.05,
             "num_ctx": 8192,
         }
 
@@ -114,9 +119,20 @@ class TestOllamaCallMapping:
         assert result == {"ok": True}
         assert get_last_usage() is None
         payload = calls[0]["json"]
-        assert payload["format"] is RESPONSE_JSON_SCHEMA
+        assert payload["format"] is not RESPONSE_JSON_SCHEMA
+        assert "maxItems" not in RESPONSE_JSON_SCHEMA["properties"]["risk_flags"]
+        risk_props = payload["format"]["properties"]["risk_flags"]
+        quality_props = payload["format"]["properties"]["per_image_observations"][
+            "items"
+        ]["properties"]["quality_issues"]
+        assert risk_props["maxItems"] == len(risk_props["items"]["enum"])
+        assert quality_props["maxItems"] == len(quality_props["items"]["enum"])
         assert "keep_alive" not in payload
-        assert payload["options"] == {"temperature": 0, "num_predict": 2048}
+        assert payload["options"] == {
+            "temperature": 0,
+            "num_predict": 2048,
+            "repeat_penalty": 1.05,
+        }
 
     def test_remote_host_trailing_slash_and_bearer_auth(self, monkeypatch, ollama_env):
         monkeypatch.setenv("OLLAMA_HOST", "https://ollama.example.com/v1/")
@@ -338,3 +354,15 @@ class TestOllamaErrorsAndSecrets:
         call_vlm(_prompt(user_content=user_content))
 
         assert calls[0]["json"]["messages"][1]["images"][0] == b64
+
+    def test_repeat_penalty_env_override_and_validation(self, monkeypatch, ollama_env):
+        monkeypatch.setenv("OLLAMA_REPEAT_PENALTY", "1.25")
+        calls = _install_requests_stub(
+            monkeypatch, _FakeResponse(json_data={"message": {"content": '{"ok": true}'}})
+        )
+        call_vlm(_prompt())
+        assert calls[0]["json"]["options"]["repeat_penalty"] == 1.25
+
+        monkeypatch.setenv("OLLAMA_REPEAT_PENALTY", "0")
+        with pytest.raises(ValueError, match="OLLAMA_REPEAT_PENALTY"):
+            call_vlm(_prompt())

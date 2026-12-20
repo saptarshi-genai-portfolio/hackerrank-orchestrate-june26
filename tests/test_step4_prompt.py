@@ -109,14 +109,29 @@ class TestHistoryBlock:
         assert "No user history available." in text
 
     def test_history_fields_and_context_reminder(self, user_history):
+        from code.schemas import USER_HISTORY_FIELDS
+
         text = _history_block(user_history)
-        assert "past_claim_count" in text
-        assert "rejected_claim" in text
-        assert "last_90_days_claim_count" in text
-        assert "history_flags" in text
+        for field in USER_HISTORY_FIELDS:
+            assert field in text
         assert "3" in text
+        assert "Mostly accepted prior claims." in text
         lower = text.lower()
         assert "context only" in lower or "risk context" in lower
+
+    def test_history_block_normalizes_none_and_nan(self):
+        text = _history_block(
+            {
+                "past_claim_count": float("nan"),
+                "rejected_claim": None,
+                "last_90_days_claim_count": 1,
+                "history_flags": "none",
+                "history_summary": None,
+            }
+        )
+        assert "- past_claim_count: unknown" in text
+        assert "- rejected_claim: unknown" in text
+        assert "- history_summary: unknown" in text
 
 
 class TestRequirementsBlock:

@@ -21,7 +21,9 @@
                 "${input:claimsPath}",
                 "--out",
                 "${input:outPath}",
-                "${input:vlmMode}"
+                "--user",
+                "${input:userIds}",
+                // "${input:vlmMode}"
             ],
             "cwd": "${workspaceFolder}",
             "console": "integratedTerminal",
@@ -43,20 +45,26 @@
             "default": "debug/out.csv"
         },
         {
-            "id": "vlmMode",
-            "type": "pickString",
-            "description": "VLM mode (cached responses vs live calls)?",
-            "options": [
-                {
-                    "label": "Cached (--cached)",
-                    "value": "--cached"
-                },
-                {
-                    "label": "Live (--live)",
-                    "value": "--live"
-                }
-            ],
-            "default": "--cached"
-        }
+            "id": "userIds",
+            "type": "promptString",
+            "description": "Comma separated user ids",
+            "default": "user_009"
+        },
+        // {
+        //     "id": "vlmMode",
+        //     "type": "pickString",
+        //     "description": "VLM mode (cached responses vs live calls)?",
+        //     "options": [
+        //         {
+        //             "label": "Cached (--cached)",
+        //             "value": "--cached"
+        //         },
+        //         {
+        //             "label": "Live (--live)",
+        //             "value": "--live"
+        //         }
+        //     ],
+        //     "default": "--cached"
+        // }
     ]
 }

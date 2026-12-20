@@ -79,6 +79,7 @@ def test_ollama_success_logs_redacted_payload_and_response(monkeypatch):
     assert entry["error"] is None
     assert entry["request"]["headers"]["Authorization"] == "[REDACTED]"
     assert entry["request"]["messages"][2]["images"][0]["__redacted_image__"] is True
+    assert entry["request"]["messages"][2]["images"][0]["sent_in_payload"] is True
     assert entry["response"]["done_reason"] == "stop"
     assert entry["response"]["prompt_eval_cached_count"] == 20
     assert entry["response"]["raw_content"] == '{"ok": true}'
@@ -210,6 +211,7 @@ def test_google_success_and_invalid_provider_logged(monkeypatch, genai_stub):
     assert entries[0]["status"] == "ok"
     assert entries[0]["response"]["parsed_result"] == {"ok": True}
     assert entries[0]["request"]["contents"][2]["__redacted_image__"] is True
+    assert entries[0]["request"]["contents"][2]["sent_in_payload"] is True
     assert entries[1]["status"] == "error"
     assert entries[1]["error"]["type"] == "ValueError"
 

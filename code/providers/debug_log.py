@@ -11,7 +11,7 @@ import hashlib
 import json
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 
 # Monkeypatchable seam so tests can redirect logs to tmp_path.
@@ -51,6 +51,7 @@ def summarize_image_bytes(mime_type: str, raw: bytes, b64_len: int | None = None
     digest = hashlib.sha256(raw).hexdigest()[:12]
     info = {
         "__redacted_image__": True,
+        "sent_in_payload": True,
         "mime_type": mime_type,
         "raw_bytes_len": len(raw),
         "sha256_12": digest,
@@ -98,7 +99,7 @@ def write_vlm_log(
 ) -> None:
     """Append one JSON line describing a VLM call to ``LOGS_DIR / LOG_FILE_NAME``."""
     entry = {
-        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "timestamp": datetime.now().astimezone().isoformat(),
         "call_id": call_id,
         "provider": provider,
         "model": model,

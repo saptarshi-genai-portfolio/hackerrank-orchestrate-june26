@@ -7,6 +7,7 @@ output, or make claim decisions.
 from __future__ import annotations
 
 import base64
+import math
 import mimetypes
 from pathlib import Path
 
@@ -17,6 +18,7 @@ from code.schemas import (
     QUALITY_ISSUE_FLAGS,
     RiskFlag,
     Severity,
+    USER_HISTORY_FIELDS,
     build_default_response_schema,
     build_response_schema,
 )
@@ -80,6 +82,7 @@ Allowed values:
 
 Output:
 - Return strict JSON only. No markdown, no prose outside JSON.
+- The values in the example below are placeholders only; derive every boolean, enum, and image ID from the actual visible evidence.
 - The JSON must match this schema exactly:
 {{
   "per_image_observations": [{{"image_id": "img_1", "observations": "visible detail only", "quality_issues": []}}],
@@ -124,15 +127,11 @@ def _history_block(user_history: dict | None) -> str:
     if not user_history:
         return "No user history available."
 
-    fields = [
-        "past_claim_count",
-        "rejected_claim",
-        "last_90_days_claim_count",
-        "history_flags",
-    ]
     lines = ["User history (risk context only; do not override clear visual evidence):"]
-    for field in fields:
+    for field in USER_HISTORY_FIELDS:
         value = user_history.get(field, "unknown")
+        if value is None or (isinstance(value, float) and math.isnan(value)):
+            value = "unknown"
         lines.append(f"- {field}: {value}")
     return "\n".join(lines)
 

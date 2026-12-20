@@ -22,6 +22,7 @@ def _claim_row(image_path, **overrides):
         "rejected_claim": 1,
         "last_90_days_claim_count": 2,
         "history_flags": "none",
+        "history_summary": "Moderate claim history.",
     }
     row.update(overrides)
     return row
@@ -97,6 +98,7 @@ class TestReviewClaimValidRow:
             "rejected_claim": 1,
             "last_90_days_claim_count": 2,
             "history_flags": "none",
+            "history_summary": "Moderate claim history.",
         }
 
     def test_explicit_history_is_used(self, monkeypatch, tmp_path, make_image):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from copy import deepcopy
 import io
 import json
 import math
@@ -31,6 +32,7 @@ from code.providers.debug_log import (
 DEFAULT_OLLAMA_HOST = "http://localhost:11434"
 DEFAULT_OLLAMA_TIMEOUT = 120.0
 DEFAULT_OLLAMA_MAX_IMAGE_DIM = 1024
+DEFAULT_OLLAMA_REPEAT_PENALTY = 1.05
 
 _VISION_ERROR_MARKERS = (
     "does not support images",
@@ -94,6 +96,46 @@ def _ollama_num_ctx() -> int | None:
 def _ollama_keep_alive() -> str | None:
     raw = (os.getenv("OLLAMA_KEEP_ALIVE") or "").strip()
     return raw or None
+
+
+def _ollama_repeat_penalty() -> float:
+    """Read OLLAMA_REPEAT_PENALTY; default 1.05 to curb loops without distorting booleans/IDs."""
+    raw = (os.getenv("OLLAMA_REPEAT_PENALTY") or "").strip()
+    if not raw:
+        return DEFAULT_OLLAMA_REPEAT_PENALTY
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        raise ValueError("OLLAMA_REPEAT_PENALTY must be a positive number.") from None
+    if math.isnan(value) or math.isinf(value) or value <= 0:
+        raise ValueError("OLLAMA_REPEAT_PENALTY must be a positive number.")
+    return value
+
+
+def _bound_enum_arrays_for_ollama(schema: dict) -> dict:
+    """Copy schema and cap enum arrays with maxItems to prevent grammar loops."""
+    bounded = deepcopy(schema)
+    props = bounded.get("properties")
+    if not isinstance(props, dict):
+        return bounded
+
+    risk_flags = props.get("risk_flags")
+    if isinstance(risk_flags, dict):
+        enum_vals = (risk_flags.get("items") or {}).get("enum")
+        if isinstance(enum_vals, list) and enum_vals:
+            risk_flags["maxItems"] = len(enum_vals)
+            risk_flags["uniqueItems"] = True
+
+    obs_items = (props.get("per_image_observations") or {}).get("items")
+    obs_props = obs_items.get("properties") if isinstance(obs_items, dict) else None
+    quality = obs_props.get("quality_issues") if isinstance(obs_props, dict) else None
+    if isinstance(quality, dict):
+        enum_vals = (quality.get("items") or {}).get("enum")
+        if isinstance(enum_vals, list) and enum_vals:
+            quality["maxItems"] = len(enum_vals)
+            quality["uniqueItems"] = True
+
+    return bounded
 
 
 def _ollama_max_image_dim() -> int:
@@ -335,11 +377,13 @@ def call(
         num_ctx = _ollama_num_ctx()
         keep_alive = _ollama_keep_alive()
         max_image_dim = _ollama_max_image_dim()
-        response_schema = resolve_response_schema(prompt)
+        repeat_penalty = _ollama_repeat_penalty()
+        response_schema = _bound_enum_arrays_for_ollama(resolve_response_schema(prompt))
 
         options: dict = {
             "temperature": 0,
             "num_predict": max_output_tokens,
+            "repeat_penalty": repeat_penalty,
         }
         if num_ctx is not None:
             options["num_ctx"] = num_ctx
