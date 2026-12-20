@@ -9,6 +9,7 @@ import argparse
 import csv
 import json
 import sys
+import time
 root = str(Path(__file__).resolve().parent.parent)
 if root not in sys.path:
     sys.path.insert(0, root)
@@ -26,11 +27,62 @@ import pandas as pd
 
 from code.orchestrator import _lookup_cached_vlm, review_claim
 from code.paths import CLAIMS_CSV, EVIDENCE_REQUIREMENTS_CSV, USER_HISTORY_CSV
+from code.providers import VLMEmptyResponse
 from code.record_processor import OUTPUT_COLUMNS
 from code.schemas import USER_HISTORY_FIELDS
 
 
 DEBUG_DIR = Path("debug")
+_sleep = time.sleep
+_MAX_RETRY_ATTEMPTS = 4
+_RETRY_BASE_DELAY_S = 5.0
+_RETRY_MAX_DELAY_S = 60.0
+_TRANSIENT_HTTP_CODES = frozenset({429, 500, 503, 504})
+_TRANSIENT_ERROR_MARKERS = (
+    "503 unavailable",
+    "429 resource_exhausted",
+    "500 internal",
+    "504 deadline_exceeded",
+    "temporarily unavailable",
+)
+
+
+def _is_transient_error(exc: Exception) -> bool:
+    """Return True for retryable provider spikes, timeouts, and runner aborts."""
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return True
+    if isinstance(exc, VLMEmptyResponse) and "done=False" in str(exc):
+        return True
+    code = getattr(exc, "code", None)
+    if isinstance(code, int) and code in _TRANSIENT_HTTP_CODES:
+        return True
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _TRANSIENT_ERROR_MARKERS)
+
+
+def _review_with_retry(
+    record: dict,
+    evidence_requirements,
+    *,
+    max_attempts: int = _MAX_RETRY_ATTEMPTS,
+    base_delay: float = _RETRY_BASE_DELAY_S,
+    max_delay: float = _RETRY_MAX_DELAY_S,
+) -> dict:
+    """Call ``review_claim`` with exponential backoff on transient errors."""
+    user_id = record.get("user_id")
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return review_claim(record, evidence_requirements, vlm_cache=None)
+        except Exception as exc:
+            if not _is_transient_error(exc) or attempt >= max_attempts:
+                raise
+            delay = min(max_delay, base_delay * (3 ** (attempt - 1)))
+            print(
+                f"[retry] ({attempt}/{max_attempts}) user_id={user_id!r} "
+                f"transient error ({type(exc).__name__}); sleeping {delay:.1f}s..."
+            )
+            _sleep(delay)
+    raise AssertionError("unreachable")
 
 
 def _cache_path_for(out_path: Path) -> Path:
@@ -230,7 +282,7 @@ def main():
                 f"[process] ({idx}/{total}) Reviewing user_id={user_id!r} "
                 f"claim_object={claim_object!r}"
             )
-            result = review_claim(record, evidence_requirements, vlm_cache=None)
+            result = _review_with_retry(record, evidence_requirements)
             vlm_response = result.get("vlm_response")
             if vlm_response is not None:
                 _append_vlm_cache_row(cache_path, result.get("user_id"), vlm_response)

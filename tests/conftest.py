@@ -132,6 +132,7 @@ def offline_safety_net(monkeypatch, tmp_path):
         "OLLAMA_KEEP_ALIVE",
         "OLLAMA_MAX_IMAGE_DIM",
         "OLLAMA_REPEAT_PENALTY",
+        "GEMINI_MAX_IMAGE_DIM",
     ):
         monkeypatch.delenv(var, raising=False)
 

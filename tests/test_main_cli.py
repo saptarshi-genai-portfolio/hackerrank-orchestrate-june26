@@ -559,3 +559,98 @@ class TestIncrementalCacheAndResume:
         assert rec["last_90_days_claim_count"] == 3
         assert rec["history_flags"] == "prior_dispute"
         assert rec["history_summary"] == "Frequent prior claims with disputes."
+
+
+class TestMainRetries:
+    def test_transient_503_retries_and_succeeds(self, monkeypatch, tmp_path):
+        import code.main as main_module
+
+        claims, history, requirements = _write_multi_inputs(tmp_path, ["u1"])
+        out_path = tmp_path / "retry.csv"
+        sleeps = []
+        attempts = {"live": 0}
+
+        class FakeServerError(Exception):
+            code = 503
+
+        def fake_review_claim(record, evidence_requirements, *, vlm_cache=None):
+            if vlm_cache is None:
+                attempts["live"] += 1
+                if attempts["live"] < 3:
+                    raise FakeServerError("503 UNAVAILABLE")
+            return _stub_result(record)
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(main_module, "USER_HISTORY_CSV", history)
+        monkeypatch.setattr(main_module, "EVIDENCE_REQUIREMENTS_CSV", requirements)
+        monkeypatch.setattr(main_module, "review_claim", fake_review_claim)
+        monkeypatch.setattr(main_module, "_sleep", lambda s: sleeps.append(s))
+        monkeypatch.setattr(
+            sys, "argv", ["main.py", "--claims", str(claims), "--out", str(out_path)]
+        )
+
+        main_module.main()
+        assert attempts["live"] == 3
+        assert sleeps == [5.0, 15.0]
+        sidecar = tmp_path / "debug" / "retry_vlm_responses.jsonl"
+        rows = [json.loads(l) for l in sidecar.read_text(encoding="utf-8").splitlines() if l.strip()]
+        assert len(rows) == 1
+        assert out_path.exists()
+
+    def test_non_transient_error_does_not_retry(self, monkeypatch, tmp_path):
+        import pytest
+        import code.main as main_module
+
+        claims, history, requirements = _write_multi_inputs(tmp_path, ["u1"])
+        out_path = tmp_path / "bad.csv"
+        sleeps = []
+        attempts = {"live": 0}
+
+        def fake_review_claim(record, evidence_requirements, *, vlm_cache=None):
+            attempts["live"] += 1
+            raise ValueError("bad request")
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(main_module, "USER_HISTORY_CSV", history)
+        monkeypatch.setattr(main_module, "EVIDENCE_REQUIREMENTS_CSV", requirements)
+        monkeypatch.setattr(main_module, "review_claim", fake_review_claim)
+        monkeypatch.setattr(main_module, "_sleep", lambda s: sleeps.append(s))
+        monkeypatch.setattr(
+            sys, "argv", ["main.py", "--claims", str(claims), "--out", str(out_path)]
+        )
+
+        with pytest.raises(ValueError, match="bad request"):
+            main_module.main()
+        assert attempts["live"] == 1
+        assert sleeps == []
+        assert not out_path.exists()
+
+    def test_exhausted_retries_preserves_prior_cache_and_skips_csv(self, monkeypatch, tmp_path):
+        import pytest
+        import code.main as main_module
+
+        claims, history, requirements = _write_multi_inputs(tmp_path, ["u1", "u2"])
+        out_path = tmp_path / "exhaust.csv"
+        sleeps = []
+
+        def fake_review_claim(record, evidence_requirements, *, vlm_cache=None):
+            if record["user_id"] == "u2":
+                raise TimeoutError("timed out")
+            return _stub_result(record)
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(main_module, "USER_HISTORY_CSV", history)
+        monkeypatch.setattr(main_module, "EVIDENCE_REQUIREMENTS_CSV", requirements)
+        monkeypatch.setattr(main_module, "review_claim", fake_review_claim)
+        monkeypatch.setattr(main_module, "_sleep", lambda s: sleeps.append(s))
+        monkeypatch.setattr(
+            sys, "argv", ["main.py", "--claims", str(claims), "--out", str(out_path)]
+        )
+
+        with pytest.raises(TimeoutError, match="timed out"):
+            main_module.main()
+        assert sleeps == [5.0, 15.0, 45.0]
+        sidecar = tmp_path / "debug" / "exhaust_vlm_responses.jsonl"
+        rows = [json.loads(l) for l in sidecar.read_text(encoding="utf-8").splitlines() if l.strip()]
+        assert [r["user_id"] for r in rows] == ["u1"]
+        assert not out_path.exists()

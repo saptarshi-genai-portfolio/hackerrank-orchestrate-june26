@@ -381,3 +381,68 @@ class TestProviderSelection:
         call_vlm(_prompt())
         assert len(sleep_recorder) == 1
         assert sleep_recorder[0] == pytest.approx(6.0)
+
+
+class TestGoogleImageNormalization:
+    def test_oversized_rgba_png_is_resized_to_rgb_jpeg(self, genai_stub):
+        import io
+        from PIL import Image
+
+        img = Image.new("RGBA", (2000, 1500), (10, 120, 220, 180))
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+        prompt = {
+            "system_prompt": "system",
+            "user_content": [{"type": "image_url", "image_url": {"url": url}}],
+        }
+
+        call_vlm(prompt)
+        part = genai_stub["calls"][0]["contents"][0]
+        assert part.inline_data.mime_type == "image/jpeg"
+        with Image.open(io.BytesIO(part.inline_data.data)) as sent_img:
+            assert sent_img.format == "JPEG"
+            assert sent_img.mode == "RGB"
+            assert max(sent_img.size) == 1024
+
+    def test_mislabeled_webp_gets_detected_mime_type(self, genai_stub):
+        import io
+        from PIL import Image
+
+        img = Image.new("RGB", (600, 400), (50, 100, 150))
+        buf = io.BytesIO()
+        img.save(buf, format="WEBP")
+        # Claim JPEG in data URL; normalizer should detect actual WEBP magic bytes.
+        url = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+        prompt = {
+            "system_prompt": "system",
+            "user_content": [{"type": "image_url", "image_url": {"url": url}}],
+        }
+
+        call_vlm(prompt)
+        part = genai_stub["calls"][0]["contents"][0]
+        assert part.inline_data.mime_type == "image/webp"
+
+    def test_gemini_max_image_dim_zero_and_validation(self, monkeypatch, genai_stub):
+        import io
+        from PIL import Image
+
+        img = Image.new("RGBA", (1200, 900), (10, 20, 30, 255))
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        raw = buf.getvalue()
+        url = "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
+        prompt = {
+            "system_prompt": "system",
+            "user_content": [{"type": "image_url", "image_url": {"url": url}}],
+        }
+
+        monkeypatch.setenv("GEMINI_MAX_IMAGE_DIM", "0")
+        call_vlm(prompt)
+        part = genai_stub["calls"][0]["contents"][0]
+        assert part.inline_data.data == raw
+        assert part.inline_data.mime_type == "image/png"
+
+        monkeypatch.setenv("GEMINI_MAX_IMAGE_DIM", "-5")
+        with pytest.raises(ValueError, match="GEMINI_MAX_IMAGE_DIM"):
+            call_vlm(prompt)

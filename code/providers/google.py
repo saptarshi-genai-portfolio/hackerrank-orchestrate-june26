@@ -8,6 +8,7 @@ import os
 from code.providers import (
     VLMEmptyResponse,
     VLMInvalidJSON,
+    normalize_image,
     parse_data_url,
     resolve_response_schema,
 )
@@ -21,12 +22,29 @@ from code.providers.debug_log import (
 )
 
 DEFAULT_GEMINI_MODEL = "gemini-3.1-flash-lite"
+DEFAULT_GEMINI_MAX_IMAGE_DIM = 1024
 
 # Model families with a configurable thinking budget.
 _THINKING_MODEL_MARKERS = ("gemini-2.5", "gemini-3")
 
 
-def _to_parts(user_content: list[dict], types) -> tuple[list, list[dict]]:
+def _gemini_max_image_dim() -> int:
+    """Read GEMINI_MAX_IMAGE_DIM; default 1024; 0 disables resizing."""
+    raw = (os.getenv("GEMINI_MAX_IMAGE_DIM") or "").strip()
+    if not raw:
+        return DEFAULT_GEMINI_MAX_IMAGE_DIM
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError("GEMINI_MAX_IMAGE_DIM must be a non-negative integer.") from None
+    if value < 0:
+        raise ValueError("GEMINI_MAX_IMAGE_DIM must be a non-negative integer.")
+    return value
+
+
+def _to_parts(
+    user_content: list[dict], types, *, max_image_dim: int = 0
+) -> tuple[list, list[dict]]:
     """Convert prompt-builder content blocks to Gemini parts and redacted log entries."""
     parts = []
     log_parts = []
@@ -38,10 +56,13 @@ def _to_parts(user_content: list[dict], types) -> tuple[list, list[dict]]:
             log_parts.append({"type": "text", "text": text})
         elif block_type == "image_url":
             mime_type, raw = parse_data_url(block["image_url"]["url"])
-            parts.append(types.Part.from_bytes(data=raw, mime_type=mime_type))
-            log_parts.append(
-                {"type": "image", **summarize_image_bytes(mime_type, raw)}
+            sent_mime, sent_raw, img_meta = normalize_image(
+                mime_type, raw, max_image_dim
             )
+            parts.append(types.Part.from_bytes(data=sent_raw, mime_type=sent_mime))
+            log_entry = summarize_image_bytes(sent_mime, sent_raw)
+            log_entry.update(img_meta)
+            log_parts.append({"type": "image", **log_entry})
         else:
             raise ValueError(f"Unsupported prompt content type: {block_type!r}")
     return parts, log_parts
@@ -101,13 +122,17 @@ def call(
             config_kwargs["thinking_config"] = thinking_config
         config = types.GenerateContentConfig(**config_kwargs)
 
-        contents, log_parts = _to_parts(prompt["user_content"], types)
+        max_image_dim = _gemini_max_image_dim()
+        contents, log_parts = _to_parts(
+            prompt["user_content"], types, max_image_dim=max_image_dim
+        )
         request_log = {
             "system_prompt": prompt["system_prompt"],
             "contents": log_parts,
             "temperature": 0,
             "candidate_count": 1,
             "max_output_tokens": max_output_tokens,
+            "max_image_dim": max_image_dim,
             "thinking_budget": thinking_budget,
             "response_schema": summarize_schema(response_schema),
         }

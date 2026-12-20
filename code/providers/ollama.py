@@ -4,18 +4,17 @@ from __future__ import annotations
 
 import base64
 from copy import deepcopy
-import io
 import json
 import math
 import os
 from urllib.parse import urlparse
 
 import requests
-from PIL import Image, UnidentifiedImageError
 
 from code.providers import (
     VLMEmptyResponse,
     VLMInvalidJSON,
+    normalize_image,
     parse_data_url,
     resolve_response_schema,
 )
@@ -152,64 +151,6 @@ def _ollama_max_image_dim() -> int:
     return value
 
 
-def _normalize_image_for_ollama(
-    mime_type: str, raw: bytes, max_dim: int
-) -> tuple[str, bytes, dict]:
-    """Convert RGBA/oversized images to RGB JPEG within ``max_dim``.
-
-    Non-image payloads (e.g. unit-test stubs) pass through unchanged.
-    """
-    if max_dim <= 0:
-        return mime_type, raw, {"resized": False}
-
-    try:
-        with Image.open(io.BytesIO(raw)) as image:
-            orig_size = image.size
-            orig_mode = image.mode
-            orig_format = image.format
-            needs_resize = max(orig_size) > max_dim
-            needs_convert = orig_mode != "RGB"
-            if not needs_resize and not needs_convert and orig_format in ("JPEG", "PNG", "WEBP"):
-                return (
-                    mime_type,
-                    raw,
-                    {"resized": False, "orig_size": list(orig_size), "orig_mode": orig_mode},
-                )
-
-            if orig_mode in ("RGBA", "LA") or (
-                orig_mode == "P" and "transparency" in image.info
-            ):
-                rgba = image.convert("RGBA")
-                background = Image.new("RGB", rgba.size, (255, 255, 255))
-                background.paste(rgba, mask=rgba.split()[-1])
-                working = background
-            elif orig_mode != "RGB":
-                working = image.convert("RGB")
-            else:
-                working = image.copy()
-
-            if needs_resize:
-                working.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
-
-            buffer = io.BytesIO()
-            working.save(buffer, format="JPEG", quality=90, optimize=True)
-            out_bytes = buffer.getvalue()
-            return (
-                "image/jpeg",
-                out_bytes,
-                {
-                    "resized": needs_resize,
-                    "converted_rgb": needs_convert,
-                    "orig_size": list(orig_size),
-                    "sent_size": list(working.size),
-                    "orig_mode": orig_mode,
-                    "orig_format": orig_format,
-                },
-            )
-    except (UnidentifiedImageError, OSError):
-        return mime_type, raw, {"resized": False}
-
-
 def _build_messages(
     system_prompt: str, user_content: list[dict], *, max_image_dim: int = 0
 ) -> tuple[list[dict], list[dict]]:
@@ -228,7 +169,7 @@ def _build_messages(
             pending_texts.append(block["text"])
         elif block_type == "image_url":
             mime_type, raw = parse_data_url(block["image_url"]["url"])
-            sent_mime, sent_raw, img_meta = _normalize_image_for_ollama(
+            sent_mime, sent_raw, img_meta = normalize_image(
                 mime_type, raw, max_image_dim
             )
             encoded = base64.b64encode(sent_raw).decode("ascii")
