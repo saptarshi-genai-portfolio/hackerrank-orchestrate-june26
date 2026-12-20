@@ -27,7 +27,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from code.vlm_client import SUPPORTED_PROVIDERS
+from code.vlm_client import SUPPORTED_PROVIDERS, _load_env
 
 MAIN_SCRIPT = REPO_ROOT / "code" / "main.py"
 DEFAULT_CLAIMS_PATH = REPO_ROOT / "dataset" / "sample_claims.csv"
@@ -35,11 +35,18 @@ DEFAULT_LOG_PATH = REPO_ROOT / "logs" / "vlm_calls.jsonl"
 DEFAULT_RESULTS_DIR = REPO_ROOT / "evaluation" / "results"
 DEFAULT_REPORT_PATH = REPO_ROOT / "evaluation" / "evaluation_report.md"
 
-# Per-provider env overrides for evaluation runs. Any future provider added to
-# code.vlm_client._PROVIDERS automatically inherits DEFAULT_PROVIDER_EVAL_INTERVAL.
-PROVIDER_EVAL_ENV: dict[str, dict[str, str]] = {
-    "google": {"DEFAULT_PROVIDER": "google", "LLM_REQUEST_INTERVAL": "6"},
-    "ollama": {"DEFAULT_PROVIDER": "ollama", "LLM_REQUEST_INTERVAL": "0"},
+# Per-provider evaluation settings. Any future provider added to
+# code.vlm_client._PROVIDERS automatically inherits interval="6" and
+# model_env="<PROVIDER>_MODEL" unless overridden here.
+PROVIDER_EVAL_CONFIG: dict[str, dict[str, str]] = {
+    "google": {
+        "interval": "6",
+        "model_env": "GEMINI_MODEL",
+    },
+    "ollama": {
+        "interval": "0",
+        "model_env": "OLLAMA_MODEL",
+    },
 }
 DEFAULT_PROVIDER_EVAL_INTERVAL = "6"
 
@@ -56,18 +63,43 @@ EVAL_COLUMNS = (
 CLAIM_STATUSES = ("supported", "contradicted", "not_enough_information")
 
 
+def _provider_config(provider: str) -> dict[str, str]:
+    return PROVIDER_EVAL_CONFIG.get(
+        provider,
+        {
+            "interval": DEFAULT_PROVIDER_EVAL_INTERVAL,
+            "model_env": f"{provider.upper()}_MODEL",
+        },
+    )
+
+
 def _provider_env(provider: str, base_env: dict[str, str] | None = None) -> dict[str, str]:
     """Build subprocess env overrides without ever reading or printing .env."""
     env = dict(os.environ if base_env is None else base_env)
-    overrides = PROVIDER_EVAL_ENV.get(
-        provider,
-        {
-            "DEFAULT_PROVIDER": provider,
-            "LLM_REQUEST_INTERVAL": DEFAULT_PROVIDER_EVAL_INTERVAL,
-        },
-    )
-    env.update(overrides)
+    cfg = _provider_config(provider)
+    env["DEFAULT_PROVIDER"] = provider
+    env["LLM_REQUEST_INTERVAL"] = cfg["interval"] or DEFAULT_PROVIDER_EVAL_INTERVAL
     return env
+
+
+def _resolve_model_name(
+    provider: str,
+    log_summary: dict | None = None,
+    env: dict[str, str] | None = None,
+) -> str:
+    """Resolve display model name dynamically from call logs or process env."""
+    if log_summary:
+        logged_models = [str(k) for k in (log_summary.get("models") or {}).keys() if k]
+        if logged_models:
+            return ", ".join(logged_models)
+    cfg = _provider_config(provider)
+    model_env = cfg.get("model_env")
+    if model_env:
+        source_env = os.environ if env is None else env
+        val = (source_env.get(model_env) or "").strip()
+        if val:
+            return val
+    return "unknown"
 
 
 def _resolve_providers(raw: str | None) -> list[str]:
@@ -289,9 +321,26 @@ def evaluate_comparison(
 ) -> str:
     """Build a Markdown side-by-side comparison table across 2+ labeled runs."""
     run_metrics = [(label, _compute_metrics(expected_df, df)) for label, df in runs]
-    header = "| Metric | " + " | ".join(f"`{label}`" for label, _ in run_metrics) + " |"
+    model_names = {
+        label: _resolve_model_name(label, (log_summaries or {}).get(label))
+        for label, _ in run_metrics
+    }
+    header = (
+        "| Metric | "
+        + " | ".join(
+            f"`{label}` (`{model_names[label]}`)" if model_names[label] != "unknown" else f"`{label}`"
+            for label, _ in run_metrics
+        )
+        + " |"
+    )
     sep = "|---|" + "|".join("---:" for _ in run_metrics) + "|"
     lines = ["## Model Comparison", "", header, sep]
+
+    lines.append(
+        "| Model | "
+        + " | ".join(f"`{model_names[label]}`" for label, _ in run_metrics)
+        + " |"
+    )
 
     for col in EVAL_COLUMNS:
         cells = [
@@ -317,15 +366,6 @@ def evaluate_comparison(
     )
 
     if log_summaries:
-        lines.append(
-            "| Model | "
-            + " | ".join(
-                ", ".join(str(k) for k in (log_summaries.get(label) or {}).get("models", {}).keys())
-                or "n/a"
-                for label, _ in run_metrics
-            )
-            + " |"
-        )
         lines.append(
             "| Calls | "
             + " | ".join(
@@ -372,6 +412,7 @@ def _render_detail_section(
     pred_df: pd.DataFrame,
     *,
     heading: str | None = None,
+    model_name: str | None = None,
     log_summary: dict | None = None,
 ) -> list[str]:
     metrics = _compute_metrics(expected_df, pred_df)
@@ -384,6 +425,8 @@ def _render_detail_section(
     if heading:
         lines.extend([f"## {heading}", ""])
 
+    if model_name:
+        lines.append(f"- **Model:** `{model_name}`")
     lines.extend(
         [
             f"- **Rows evaluated:** {n}",
@@ -499,21 +542,37 @@ def evaluate(
     if failures:
         lines.extend(["## Failed Providers", ""])
         for provider, code in failures:
-            lines.append(f"- **`{provider}`**: exited with status `{code}`")
+            model_name = _resolve_model_name(
+                provider, (log_summaries or {}).get(provider)
+            )
+            lines.append(
+                f"- **`{provider}`** (model: `{model_name}`): exited with status `{code}`"
+            )
         lines.append("")
 
     if include_all_sections and comparison_runs:
         for label, df in comparison_runs:
             ls = log_summaries.get(label) if log_summaries else None
+            model_name = _resolve_model_name(label, ls)
             lines.extend(
                 _render_detail_section(
-                    expected_df, df, heading=f"Provider: `{label}`", log_summary=ls
+                    expected_df,
+                    df,
+                    heading=f"Provider: `{label}` (model: `{model_name}`)",
+                    model_name=model_name,
+                    log_summary=ls,
                 )
             )
             lines.append("")
     else:
+        single_models = [str(k) for k in ((log_summary or {}).get("models") or {}).keys() if k]
         lines.extend(
-            _render_detail_section(expected_df, pred_df, log_summary=log_summary)
+            _render_detail_section(
+                expected_df,
+                pred_df,
+                model_name=", ".join(single_models) if single_models else None,
+                log_summary=log_summary,
+            )
         )
 
     return "\n".join(lines).rstrip() + "\n"
@@ -613,6 +672,8 @@ def main() -> None:
         help="Markdown output path for the report (default: evaluation/evaluation_report.md).",
     )
     args = parser.parse_args()
+    # Load .env dynamically via the shared loader (override=False; no-op in tests).
+    _load_env()
 
     expected_path = Path(args.expected)
     expected_df = pd.read_csv(expected_path)
@@ -655,7 +716,12 @@ def main() -> None:
         if not runs:
             lines = ["# Evaluation Report", "", "## Failed Providers", ""]
             for provider, code in failures:
-                lines.append(f"- **`{provider}`**: exited with status `{code}`")
+                model_name = _resolve_model_name(
+                    provider, log_summaries.get(provider)
+                )
+                lines.append(
+                    f"- **`{provider}`** (model: `{model_name}`): exited with status `{code}`"
+                )
             report = "\n".join(lines) + "\n"
             if args.report:
                 out_path = Path(args.report)

@@ -11,6 +11,7 @@ from code.evaluation.main import (
     _jaccard,
     _parse_pred_spec,
     _provider_env,
+    _resolve_model_name,
     _resolve_providers,
     evaluate,
     evaluate_comparison,
@@ -54,6 +55,7 @@ def test_evaluate_comparison_table():
 
     table = evaluate_comparison(expected, [("run_a", wrong), ("run_b", expected)])
     assert "| Metric | `run_a` | `run_b` |" in table
+    assert "| Model | `unknown` | `unknown` |" in table
     assert "| `claim_status` | 0/1 (0.0%) | 1/1 (100.0%) |" in table
 
 
@@ -130,6 +132,26 @@ def test_provider_env_sets_expected_defaults():
     future_env = _provider_env("anthropic", base_env=base)
     assert future_env["DEFAULT_PROVIDER"] == "anthropic"
     assert future_env["LLM_REQUEST_INTERVAL"] == "6"
+
+
+def test_resolve_model_name_prefers_logs_then_env_then_default():
+    # Logged model always wins.
+    assert (
+        _resolve_model_name(
+            "ollama",
+            log_summary={"models": {"gemma3:4b": 5}},
+            env={"OLLAMA_MODEL": "other"},
+        )
+        == "gemma3:4b"
+    )
+    # Env key fallback without reading .env.
+    assert _resolve_model_name("ollama", env={"OLLAMA_MODEL": "qwen2.5vl:7b"}) == "qwen2.5vl:7b"
+    assert _resolve_model_name("google", env={"GEMINI_MODEL": "gemini-3.5-flash-lite"}) == "gemini-3.5-flash-lite"
+    # Future provider follows <PROVIDER>_MODEL convention.
+    assert _resolve_model_name("anthropic", env={"ANTHROPIC_MODEL": "claude-sonnet"}) == "claude-sonnet"
+    # Unset env yields "unknown" (no hardcoded model names in evaluation/main.py).
+    assert _resolve_model_name("google", env={}) == "unknown"
+    assert _resolve_model_name("ollama", env={}) == "unknown"
 
 
 def test_invalid_provider_filter_raises():
@@ -211,11 +233,12 @@ def test_zero_arg_runs_all_supported_providers_and_writes_report(monkeypatch, tm
 
     report = report_path.read_text(encoding="utf-8")
     assert "## Model Comparison" in report
-    assert "google-model" in report
-    assert "ollama-model" in report
+    assert "`google` (`google-model`)" in report
+    assert "`ollama` (`ollama-model`)" in report
+    assert "| Model | `google-model` | `ollama-model` |" in report
     assert "old" not in report  # stale log line excluded by offset slicing
-    assert "## Provider: `google`" in report
-    assert "## Provider: `ollama`" in report
+    assert "## Provider: `google` (model: `google-model`)" in report
+    assert "## Provider: `ollama` (model: `ollama-model`)" in report
     assert "$0.00 (local Ollama)" in report
 
 
@@ -235,6 +258,8 @@ def test_one_provider_failure_continues_and_reports_failure(monkeypatch, tmp_pat
         expected_df.to_csv(out_csv, index=False)
         return SimpleNamespace(returncode=0)
 
+    monkeypatch.setenv("GEMINI_MODEL", "env-gemini-model")
+    monkeypatch.setenv("OLLAMA_MODEL", "env-ollama-model")
     monkeypatch.setattr(eval_main.subprocess, "run", fake_run)
     monkeypatch.setattr(
         sys,
@@ -255,5 +280,5 @@ def test_one_provider_failure_continues_and_reports_failure(monkeypatch, tmp_pat
     eval_main.main()
     report = report_path.read_text(encoding="utf-8")
     assert "## Failed Providers" in report
-    assert "**`google`**: exited with status `2`" in report
-    assert "## Provider: `ollama`" in report
+    assert "**`google`** (model: `env-gemini-model`): exited with status `2`" in report
+    assert "## Provider: `ollama` (model: `env-ollama-model`)" in report

@@ -23,6 +23,7 @@ from code.providers.debug_log import (
 
 DEFAULT_GEMINI_MODEL = "gemini-3.1-flash-lite"
 DEFAULT_GEMINI_MAX_IMAGE_DIM = 1024
+_THINKING_MIN_MAX_OUTPUT_TOKENS = 8192
 
 # Model families with a configurable thinking budget.
 _THINKING_MODEL_MARKERS = ("gemini-2.5", "gemini-3")
@@ -109,15 +110,29 @@ def call(
         response_schema = resolve_response_schema(prompt)
         model = (os.getenv("GEMINI_MODEL") or "").strip() or DEFAULT_GEMINI_MODEL
 
+        thinking_config, thinking_budget = _thinking_config(model, types)
+        # Thinking models share max_output_tokens between hidden thinking and JSON
+        # output; ensure headroom when neither thinking budget nor max output
+        # tokens is explicitly configured in the environment.
+        effective_max_output_tokens = max_output_tokens
+        has_explicit_max_tokens = bool((os.getenv("LLM_MAX_OUTPUT_TOKENS") or "").strip())
+        if (
+            _supports_thinking(model)
+            and thinking_config is None
+            and not has_explicit_max_tokens
+        ):
+            effective_max_output_tokens = max(
+                max_output_tokens, _THINKING_MIN_MAX_OUTPUT_TOKENS
+            )
+
         config_kwargs = {
             "system_instruction": prompt["system_prompt"],
             "response_mime_type": "application/json",
             "response_json_schema": response_schema,
             "temperature": 0,
             "candidate_count": 1,
-            "max_output_tokens": max_output_tokens,
+            "max_output_tokens": effective_max_output_tokens,
         }
-        thinking_config, thinking_budget = _thinking_config(model, types)
         if thinking_config is not None:
             config_kwargs["thinking_config"] = thinking_config
         config = types.GenerateContentConfig(**config_kwargs)
@@ -131,7 +146,7 @@ def call(
             "contents": log_parts,
             "temperature": 0,
             "candidate_count": 1,
-            "max_output_tokens": max_output_tokens,
+            "max_output_tokens": effective_max_output_tokens,
             "max_image_dim": max_image_dim,
             "thinking_budget": thinking_budget,
             "response_schema": summarize_schema(response_schema),
@@ -145,8 +160,10 @@ def call(
         )
 
         usage = None
+        thoughts_tokens = None
         usage_meta = getattr(response, "usage_metadata", None)
         if usage_meta is not None:
+            thoughts_tokens = getattr(usage_meta, "thoughts_token_count", None)
             usage = {
                 key: getattr(usage_meta, key, None)
                 for key in (
@@ -156,10 +173,19 @@ def call(
                 )
             }
 
+        candidates = getattr(response, "candidates", None)
+        finish_reason = (
+            str(getattr(candidates[0], "finish_reason", None))
+            if candidates
+            else None
+        )
+
         parsed = getattr(response, "parsed", None)
         text = getattr(response, "text", None)
         response_log = {
             "has_parsed": parsed is not None,
+            "finish_reason": finish_reason,
+            "thoughts_token_count": thoughts_tokens,
             "raw_text": text if isinstance(text, str) else None,
             "usage": usage,
         }
@@ -168,11 +194,25 @@ def call(
             result = parsed.model_dump() if hasattr(parsed, "model_dump") else parsed
         else:
             if not text:
-                raise VLMEmptyResponse("Gemini returned an empty response.")
+                raise VLMEmptyResponse(
+                    f"Gemini returned an empty response "
+                    f"(finish_reason={finish_reason!r}, thoughts_tokens={thoughts_tokens!r}, "
+                    f"max_output_tokens={effective_max_output_tokens})."
+                )
             try:
                 result = json.loads(text)
-            except (TypeError, ValueError):
-                raise VLMInvalidJSON("Gemini returned invalid JSON.") from None
+            except (TypeError, ValueError) as exc:
+                detail = (
+                    f", error={exc.msg!r} at line {exc.lineno} col {exc.colno}"
+                    if isinstance(exc, json.JSONDecodeError)
+                    else ""
+                )
+                raise VLMInvalidJSON(
+                    "Gemini returned invalid JSON "
+                    f"(finish_reason={finish_reason!r}, thoughts_tokens={thoughts_tokens!r}, "
+                    f"max_output_tokens={effective_max_output_tokens}, "
+                    f"text_len={len(text)}{detail})."
+                ) from None
 
         if not isinstance(result, dict):
             response_log["parsed_type"] = type(result).__name__

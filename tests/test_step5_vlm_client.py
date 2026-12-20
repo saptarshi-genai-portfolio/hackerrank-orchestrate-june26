@@ -446,3 +446,30 @@ class TestGoogleImageNormalization:
         monkeypatch.setenv("GEMINI_MAX_IMAGE_DIM", "-5")
         with pytest.raises(ValueError, match="GEMINI_MAX_IMAGE_DIM"):
             call_vlm(prompt)
+
+    def test_thinking_model_without_budget_gets_output_headroom(self, monkeypatch, genai_stub):
+        monkeypatch.setenv("GEMINI_MODEL", "gemini-3.8-flash")
+        monkeypatch.delenv("GEMINI_THINKING_BUDGET", raising=False)
+        monkeypatch.delenv("LLM_MAX_OUTPUT_TOKENS", raising=False)
+        call_vlm(_prompt())
+        assert genai_stub["calls"][0]["config"].max_output_tokens == 8192
+
+    def test_invalid_json_reports_finish_reason_and_thoughts_tokens(self, monkeypatch, genai_stub):
+        monkeypatch.setenv("GEMINI_MODEL", "gemini-3.8-flash")
+        genai_stub["response"] = SimpleNamespace(
+            parsed=None,
+            text='{"per_image_observations": [{"quality_issues',
+            candidates=[SimpleNamespace(finish_reason="MAX_TOKENS")],
+            usage_metadata=SimpleNamespace(
+                prompt_token_count=3076,
+                candidates_token_count=72,
+                thoughts_token_count=1962,
+                total_token_count=5110,
+            ),
+        )
+        with pytest.raises(VLMInvalidJSON) as exc_info:
+            call_vlm(_prompt())
+        msg = str(exc_info.value)
+        assert "MAX_TOKENS" in msg
+        assert "thoughts_tokens=1962" in msg
+        assert "max_output_tokens=8192" in msg
