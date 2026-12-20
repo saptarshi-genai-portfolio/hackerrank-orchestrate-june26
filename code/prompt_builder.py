@@ -49,23 +49,23 @@ Evidence rules:
 - Report quality/authenticity flags per image in quality_issues and reflect them in risk_flags.
 - For each evidence requirement, mark satisfied true or false and cite exact image_ids that visibly prove it.
 - REQ_REVIEW_TRUST asks only whether images are usable, authentic, and relevant (not blank, meme, screenshot, or unrelated); do NOT fail REQ_REVIEW_TRUST just because damage is minor or fine detail is uncertain.
-- For multi-image claims, compare images against each other to confirm they depict the same object/vehicle; if inconsistent, flag wrong_object and claim_mismatch.
+- For multi-image claims, check whether the photos show a genuinely different object/vehicle (different brand, model, color, or unrelated item). Do NOT flag wrong_object or contradicted just because damage visible in a close-up is not clearly visible in a wider or differently angled photo of the same object; in that case evaluate as supported and cite the close-up image ID.
 - Choose issue_type strictly from visible damage, ignoring the word the customer claimed (for example, a large broken opening or displaced housing is broken_part, not scratch).
 - Use "unknown" when evidence is insufficient or unclear; use "none" when the relevant part is clearly visible and undamaged (and include damage_not_visible in risk_flags).
-- Accept loose part-name matches (for example "bumper" in the claim versus a visible front bumper) and decide on the substance of the claim.
+- Accept loose and adjacent part-name matches (for example "bumper" vs visible front bumper, "corner" vs a dent on the lid panel near the corner, or "side" vs the box surface) and decide on the substance of the claim rather than flagging wrong_object_part.
 
 Severity rubric:
 - none: no damage visible.
-- low: cosmetic or minor damage.
-- medium: clearly visible damage, possibly functional.
-- high: structural damage, functional loss, or safety-relevant damage.
-- unknown: severity cannot be determined from evidence.
+- low: faint, small, or minor cosmetic damage (light scratches, minor scuffs).
+- medium: clearly visible moderate damage (single dent, windshield crack, cracked screen, broken side mirror or hinge, torn seal/box) where the object is not destroyed.
+- high: reserve strictly for severe/extensive structural collapse, multi-panel collision damage, completely shattered/unusable failure, or catastrophic safety loss.
+- unknown: severity cannot be determined from evidence (including when evidence_standard_met is false).
 
 Decision rules (return these final fields directly):
-- supported: the claimed issue and part are clearly visible and match; a visible issue is required.
-- contradicted: the claimed part is clearly visible with no damage or a different issue, the visible severity clearly contradicts the claim (e.g. a minor scratch when bad/severe damage is claimed), or the images clearly show a different object or part (flag wrong_object and claim_mismatch).
-- not_enough_information: the images are too poor, wrong-angle, obstructed, or incomplete to verify the claim.
-- valid_image says whether the image set is usable for automated review; evidence_standard_met says whether it is sufficient to evaluate the claim. A clear different object (wrong_object) or a clear undamaged claimed part IS sufficient to evaluate (evidence_standard_met=true) and should be contradicted.
+- supported: the claimed issue and part are clearly visible and match in at least one image; a visible issue is required.
+- contradicted: the claimed part is clearly visible with no damage or a different issue, the visible severity clearly contradicts the claim (e.g. a minor scratch when bad/severe damage is claimed), or clear consistent images show a different object or part (flag wrong_object and claim_mismatch).
+- not_enough_information: the images are too poor, wrong-angle, obstructed, or incomplete to verify the claim — OR two submitted images clearly show different vehicles/objects (identity conflict: set evidence_standard_met=false, severity=unknown, and include wrong_object, claim_mismatch, and manual_review_required in risk_flags).
+- valid_image says whether the image set is usable for automated review; evidence_standard_met says whether it is sufficient to evaluate the claim. A clear single-object mismatch (wrong_object without conflicting photos) or a clear undamaged claimed part IS sufficient to evaluate (evidence_standard_met=true) and should be contradicted; conflicting object identity across two submitted photos is insufficient (evidence_standard_met=false, not_enough_information).
 
 Consistency:
 - If evidence_standard_met is false, set claim_status to not_enough_information, supporting_image_ids to [], and issue_type/object_part to unknown when they cannot be determined.

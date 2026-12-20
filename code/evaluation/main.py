@@ -123,7 +123,7 @@ def _load_log_summary(log_path: Path, n_rows: int) -> dict | None:
     }
 
 
-def evaluate(expected_df: pd.DataFrame, pred_df: pd.DataFrame, *, log_summary: dict | None = None) -> str:
+def _compute_metrics(expected_df: pd.DataFrame, pred_df: pd.DataFrame) -> dict:
     exp = expected_df.set_index("user_id")
     act = pred_df.set_index("user_id")
     user_ids = [uid for uid in act.index if uid in exp.index]
@@ -131,54 +131,128 @@ def evaluate(expected_df: pd.DataFrame, pred_df: pd.DataFrame, *, log_summary: d
         raise ValueError("No overlapping user_id rows between expected and prediction CSVs.")
 
     n = len(user_ids)
-    lines = [
-        "# Evaluation Report",
-        "",
-        f"- **Rows evaluated:** {n}",
-        "",
-        "## Exact-Match Accuracy",
-        "",
-        "| Column | Exact Match | Accuracy |",
-        "|---|---:|---:|",
-    ]
-    for col in EVAL_COLUMNS:
-        hits = sum(
+    col_hits = {
+        col: sum(
             _norm_bool_or_str(exp.loc[u, col]) == _norm_bool_or_str(act.loc[u, col])
             for u in user_ids
         )
-        lines.append(f"| `{col}` | {hits}/{n} | {hits / n * 100:.1f}% |")
-
-    risk_jacc = sum(_jaccard(_split_set(exp.loc[u, "risk_flags"]), _split_set(act.loc[u, "risk_flags"])) for u in user_ids) / n
-    supp_jacc = sum(_jaccard(_split_set(exp.loc[u, "supporting_image_ids"]), _split_set(act.loc[u, "supporting_image_ids"])) for u in user_ids) / n
-    lines.extend(
-        [
-            "",
-            f"- **`risk_flags` mean Jaccard:** {risk_jacc:.3f}",
-            f"- **`supporting_image_ids` mean Jaccard:** {supp_jacc:.3f}",
-        ]
-    )
-
+        for col in EVAL_COLUMNS
+    }
+    risk_jacc = sum(
+        _jaccard(_split_set(exp.loc[u, "risk_flags"]), _split_set(act.loc[u, "risk_flags"]))
+        for u in user_ids
+    ) / n
+    supp_jacc = sum(
+        _jaccard(
+            _split_set(exp.loc[u, "supporting_image_ids"]),
+            _split_set(act.loc[u, "supporting_image_ids"]),
+        )
+        for u in user_ids
+    ) / n
     pairs = [
         (_norm_bool_or_str(exp.loc[u, "claim_status"]), _norm_bool_or_str(act.loc[u, "claim_status"]))
         for u in user_ids
     ]
     per_class, macro_f1 = _classification_metrics(pairs, CLAIM_STATUSES)
+    return {
+        "exp": exp,
+        "act": act,
+        "user_ids": user_ids,
+        "n": n,
+        "col_hits": col_hits,
+        "risk_jacc": risk_jacc,
+        "supp_jacc": supp_jacc,
+        "pairs": pairs,
+        "per_class": per_class,
+        "macro_f1": macro_f1,
+    }
+
+
+def evaluate_comparison(
+    expected_df: pd.DataFrame, runs: list[tuple[str, pd.DataFrame]]
+) -> str:
+    """Build a Markdown side-by-side comparison table across 2+ labeled runs."""
+    run_metrics = [(label, _compute_metrics(expected_df, df)) for label, df in runs]
+    header = "| Metric | " + " | ".join(f"`{label}`" for label, _ in run_metrics) + " |"
+    sep = "|---|" + "|".join("---:" for _ in run_metrics) + "|"
+    lines = ["## Model Comparison", "", header, sep]
+
+    for col in EVAL_COLUMNS:
+        cells = [
+            f"{m['col_hits'][col]}/{m['n']} ({m['col_hits'][col] / m['n'] * 100:.1f}%)"
+            for _, m in run_metrics
+        ]
+        lines.append(f"| `{col}` | " + " | ".join(cells) + " |")
+
+    lines.append(
+        "| `claim_status` Macro-F1 | "
+        + " | ".join(f"{m['macro_f1']:.3f}" for _, m in run_metrics)
+        + " |"
+    )
+    lines.append(
+        "| `risk_flags` mean Jaccard | "
+        + " | ".join(f"{m['risk_jacc']:.3f}" for _, m in run_metrics)
+        + " |"
+    )
+    lines.append(
+        "| `supporting_image_ids` mean Jaccard | "
+        + " | ".join(f"{m['supp_jacc']:.3f}" for _, m in run_metrics)
+        + " |"
+    )
+    return "\n".join(lines) + "\n"
+
+
+def evaluate(
+    expected_df: pd.DataFrame,
+    pred_df: pd.DataFrame,
+    *,
+    log_summary: dict | None = None,
+    comparison_runs: list[tuple[str, pd.DataFrame]] | None = None,
+) -> str:
+    metrics = _compute_metrics(expected_df, pred_df)
+    exp = metrics["exp"]
+    act = metrics["act"]
+    user_ids = metrics["user_ids"]
+    n = metrics["n"]
+
+    lines = ["# Evaluation Report", ""]
+    if comparison_runs and len(comparison_runs) >= 2:
+        lines.append(evaluate_comparison(expected_df, comparison_runs).rstrip())
+        lines.append("")
+
+    lines.extend(
+        [
+            f"- **Rows evaluated:** {n}",
+            "",
+            "## Exact-Match Accuracy",
+            "",
+            "| Column | Exact Match | Accuracy |",
+            "|---|---:|---:|",
+        ]
+    )
+    for col in EVAL_COLUMNS:
+        hits = metrics["col_hits"][col]
+        lines.append(f"| `{col}` | {hits}/{n} | {hits / n * 100:.1f}% |")
+
     lines.extend(
         [
             "",
-            f"## `claim_status` Metrics (Macro-F1: {macro_f1:.3f})",
+            f"- **`risk_flags` mean Jaccard:** {metrics['risk_jacc']:.3f}",
+            f"- **`supporting_image_ids` mean Jaccard:** {metrics['supp_jacc']:.3f}",
+            "",
+            f"## `claim_status` Metrics (Macro-F1: {metrics['macro_f1']:.3f})",
             "",
             "| Class | Precision | Recall | F1 | Support |",
             "|---|---:|---:|---:|---:|",
         ]
     )
     for label in CLAIM_STATUSES:
-        m = per_class[label]
+        m = metrics["per_class"][label]
         lines.append(
             f"| `{label}` | {m['precision']:.3f} | {m['recall']:.3f} | {m['f1']:.3f} | {m['support']} |"
         )
 
-    confusion = Counter(pairs)
+    confusion = Counter(metrics["pairs"])
     lines.extend(["", "### Confusion Matrix (`expected -> predicted`)", ""])
     for (e_val, a_val), count in sorted(confusion.items()):
         lines.append(f"- `{e_val}` -> `{a_val}`: **{count}**")
@@ -230,6 +304,18 @@ def evaluate(expected_df: pd.DataFrame, pred_df: pd.DataFrame, *, log_summary: d
     return "\n".join(lines) + "\n"
 
 
+def _parse_pred_spec(spec: str) -> tuple[str, Path]:
+    if "=" in spec:
+        label, path_str = spec.split("=", 1)
+        label = label.strip()
+        path = Path(path_str.strip())
+        if not label or not path_str.strip():
+            raise ValueError(f"Invalid --pred spec {spec!r}; expected label=path or path.")
+        return label, path
+    path = Path(spec.strip())
+    return path.stem, path
+
+
 DEFAULT_REPORT_PATH = REPO_ROOT / "evaluation" / "evaluation_report.md"
 
 
@@ -242,8 +328,12 @@ def main() -> None:
     )
     parser.add_argument(
         "--pred",
+        action="append",
         required=True,
-        help="Path to predicted output CSV (e.g. debug/out.csv).",
+        help=(
+            "Prediction CSV path or label=path. Pass multiple times to include a "
+            "Model Comparison table (the last --pred is reported in full)."
+        ),
     )
     parser.add_argument(
         "--log",
@@ -258,9 +348,15 @@ def main() -> None:
     args = parser.parse_args()
 
     expected_df = pd.read_csv(args.expected)
-    pred_df = pd.read_csv(args.pred)
-    log_summary = _load_log_summary(Path(args.log), len(pred_df))
-    report = evaluate(expected_df, pred_df, log_summary=log_summary)
+    runs = [(label, pd.read_csv(path)) for label, path in (_parse_pred_spec(s) for s in args.pred)]
+    _, primary_df = runs[-1]
+    log_summary = _load_log_summary(Path(args.log), len(primary_df))
+    report = evaluate(
+        expected_df,
+        primary_df,
+        log_summary=log_summary,
+        comparison_runs=runs if len(runs) >= 2 else None,
+    )
 
     if args.report:
         out_path = Path(args.report)
