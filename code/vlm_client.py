@@ -44,6 +44,7 @@ _PROVIDERS = {
     "google": google_provider.call,
     "ollama": ollama_provider.call,
 }
+SUPPORTED_PROVIDERS: tuple[str, ...] = tuple(_PROVIDERS.keys())
 
 
 def get_last_usage() -> dict | None:
