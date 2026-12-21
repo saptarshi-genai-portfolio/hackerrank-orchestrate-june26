@@ -48,7 +48,47 @@ class IssueType(str, Enum):
     NONE = "none"
     UNKNOWN = "unknown"
 
+SEVERITY_RUBRIC = """\
+Severity measures the VISIBLE EXTENT of damage on the shown object, not the claim's wording or adjectives.
+Judge from the image, not the transcript ("badly", "severe", "shattered" in text do NOT raise severity).
 
+Values:
+- none: no damage visible; part clearly visible and undamaged. MUST match issue_type=none.
+- low: cosmetic/minor damage only:
+  * light scratches, scuffs, paint marks
+  * small or single cosmetic dent/crease (car panel, laptop corner, package box/corner)
+- medium: clearly visible localized damage, more than cosmetic but not destroying the object:
+  * moderate single dent
+  * single windshield crack
+  * cracked or shattered single laptop screen (one panel)
+  * broken single component: side mirror, hinge, trim, seal
+  * torn packaging, crushed package corner/side
+  * localized water damage / liquid stain
+  * missing part/contents that can be verified
+- high: strictly severe/extensive:
+  * multi-panel collision damage
+  * structural collapse
+  * object completely destroyed/unusable
+  * catastrophic safety failure
+  Do NOT use high for a single dent, single cracked/shattered screen, torn box, or broken mirror.
+- unknown: damage cannot be assessed:
+  * identity conflict across submitted images (two different objects)
+  * issue_type=unknown due to insufficient/unusable evidence (no usable image shows the claimed object/part)
+  * not_enough_information where no visible damage can be determined
+
+Wrong-object exception (single-image mismatch, no identity conflict):
+- When the image clearly shows a different object than claim_object (wrong_object, claim_status=contradicted):
+  * object_part=unknown, issue_type=unknown
+  * severity reflects visible damage on the shown object: none if undamaged; low for minor crease/dent/scuff; medium for clear localized damage; high only for severe/extensive damage.
+  * This is the ONLY case where issue_type=unknown may pair with severity other than unknown.
+
+Consistency:
+- issue_type=none -> severity=none
+- issue_type=unknown + not_enough_information -> severity=unknown
+- identity conflict across submitted images -> severity=unknown even if issue_type is otherwise known
+- supported -> severity must be low/medium/high (never unknown/none unless issue_type=none)
+- otherwise low/medium/high from visible extent only
+"""
 class Severity(str, Enum):
     NONE = "none"
     LOW = "low"
@@ -223,7 +263,7 @@ class ReviewResponse(BaseModel):
         ),
     )
     severity: Severity = Field(
-        description="Follow the severity rubric. Use 'none' only when issue_type is 'none'; use 'unknown' when the issue is not assessable.",
+        description=SEVERITY_RUBRIC,
     )
     claim_status: ClaimStatus = Field(
         description="supported: claimed issue and part are clearly visible and match. contradicted: claimed part is clearly visible with no damage or a different issue, or images clearly show a different object or part. not_enough_information: images are too poor, wrong-angle, obstructed, or incomplete to verify.",
