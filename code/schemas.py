@@ -8,6 +8,31 @@ from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field
 
+ISSUE_TYPE_RUBRIC = """\
+Report the damage ACTUALLY VISIBLE in the images — not the damage claimed in the text.
+If the visible issue differs from the claim, report the visible one; do not fall back to 'none' or 'unknown'.
+Use 'none' only when the relevant part is clearly visible AND undamaged.
+Use 'unknown' only when the issue cannot be determined (wrong object, part not visible, occluded, cropped, blurry, unusable image).
+NEVER use 'unknown' as a fallback for "no damage found".
+
+Values:
+- dent: surface pushed in or deformed; no puncture, no material removed. Car body panels, package box sides/corners, laptop casing. Not for glass.
+- scratch: linear surface abrasion or paint/coating mark; no deformation, no fracture. Not for glass fractures.
+- crack: single linear fracture in a rigid surface (glass, plastic, screen, casing); part still one piece.
+- glass_shatter: glass or display broken into multiple fragments or widespread spiderweb; use INSTEAD OF 'crack' when fractures radiate widely or fragments are missing.
+- broken_part: a component is separated, snapped off, or non-functional as a unit (snapped hinge, detached bumper clip, broken seal). Use INSTEAD OF 'crack' when the part itself fails.
+- missing_part: a component that should be present is absent (missing seal, missing item, missing trim). Not for occluded parts.
+- torn_packaging: packaging material ripped or opened along a tear. Package only.
+- crushed_packaging: packaging compressed, collapsed, or caved in. Package only.
+- water_damage: evidence of liquid contact — residue, tide marks, corrosion, moisture warping.
+- stain: discoloration or mark without clear liquid evidence — dirt, oil, smudge. Prefer 'water_damage' if liquid is evident.
+- none: claimed part is clearly visible and undamaged; requires valid_image=true and part visible.
+- unknown: issue cannot be determined from the images.
+
+Precedence: unknown if evidence insufficient; none only if part clearly visible and undamaged;
+glass_shatter over crack; broken_part over crack; water_damage over stain;
+missing_part only if expected and absent.
+"""
 
 class IssueType(str, Enum):
     DENT = "dent"
@@ -184,7 +209,7 @@ class ReviewResponse(BaseModel):
         description="Give one short sentence explaining the evidence decision, grounded in what is visible.",
     )
     issue_type: IssueType = Field(
-        description="Report the issue actually visible; use 'none' if the relevant part is clearly visible and undamaged, or 'unknown' if it cannot be determined.",
+        description=ISSUE_TYPE_RUBRIC,
     )
     object_part: str = Field(
         description="Report the relevant part using only this claim_object's allowed values; use 'unknown' if undetermined. Accept loose name matches such as 'bumper' for a visible front bumper.",

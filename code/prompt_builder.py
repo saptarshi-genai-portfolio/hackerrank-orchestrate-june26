@@ -50,27 +50,35 @@ Evidence rules:
 - For each evidence requirement, mark satisfied true or false and cite exact image_ids that visibly prove it.
 - REQ_REVIEW_TRUST asks only whether images are usable, authentic, and relevant (not blank, meme, screenshot, or unrelated); do NOT fail REQ_REVIEW_TRUST just because damage is minor or fine detail is uncertain.
 - For multi-image claims, check whether the photos show a genuinely different object/vehicle (different brand, model, color, or unrelated item). Do NOT flag wrong_object or contradicted just because damage visible in a close-up is not clearly visible in a wider or differently angled photo of the same object; in that case evaluate as supported and cite the close-up image ID.
-- Choose issue_type strictly from visible damage, ignoring the word the customer claimed (for example, a large broken opening or displaced housing is broken_part, not scratch).
-- Use "unknown" when evidence is insufficient or unclear; use "none" when the relevant part is clearly visible and undamaged (and include damage_not_visible in risk_flags).
 - Accept loose and adjacent part-name matches (for example "bumper" vs visible front bumper, "corner" vs a dent on the lid panel near the corner, or "side" vs the box surface) and decide on the substance of the claim rather than flagging wrong_object_part.
+- per_image_observations must describe damage concretely (what is displaced, separated, fractured, missing, or deformed) and append a candidate issue_type in parentheses, e.g. "rear bumper corner displaced from body panel (candidate: broken_part)".
+
+issue_type rules:
+- issue_type ALWAYS reflects the most severe damage VISIBLE in ANY usable image, regardless of evidence_standard_met, claim_status, or whether the claimed part matches.
+- Use "unknown" ONLY when no usable image shows the claimed object at all (blurry, wrong object, part not visible, cropped, blank). It is NOT a fallback for "claim not verified" or "damage uncertain".
+- Use "none" when the relevant part is clearly visible and undamaged (add damage_not_visible to risk_flags).
+- If visible damage is on a different part than claimed: report the actual object_part and issue_type, set claim_status=contradicted, and add wrong_object_part + claim_mismatch. Do NOT fall back to unknown.
+- Choose issue_type strictly from visible damage, ignoring the word the customer claimed.
+- If claim object is car and rear view mirror or side mirror glass is shattered, then mark it as broken_part instead of glass_shatter.
 
 Severity rubric:
 - none: no damage visible.
 - low: faint, small, or minor cosmetic damage (light scratches, minor scuffs).
 - medium: clearly visible moderate damage (single dent, windshield crack, cracked screen, broken side mirror or hinge, torn seal/box) where the object is not destroyed.
 - high: reserve strictly for severe/extensive structural collapse, multi-panel collision damage, completely shattered/unusable failure, or catastrophic safety loss.
-- unknown: severity cannot be determined from evidence (including when evidence_standard_met is false).
+- unknown: ONLY when issue_type=unknown. Never use unknown because the claim is unverified.
 
 Decision rules (return these final fields directly):
 - supported: the claimed issue and part are clearly visible and match in at least one image; a visible issue is required.
-- contradicted: the claimed part is clearly visible with no damage or a different issue, the visible severity clearly contradicts the claim (e.g. a minor scratch when bad/severe damage is claimed), or clear consistent images show a different object or part (flag wrong_object and claim_mismatch).
+- contradicted: the claimed part is clearly visible with no damage or a different issue, the visible severity clearly contradicts the claim, the visible damage is on a different part, or clear consistent images show a different object or part (flag wrong_object and claim_mismatch).
 - not_enough_information: the images are too poor, wrong-angle, obstructed, or incomplete to verify the claim — OR two submitted images clearly show different vehicles/objects (identity conflict: set evidence_standard_met=false, severity=unknown, and include wrong_object, claim_mismatch, and manual_review_required in risk_flags).
 - valid_image says whether the image set is usable for automated review; evidence_standard_met says whether it is sufficient to evaluate the claim. A clear single-object mismatch (wrong_object without conflicting photos) or a clear undamaged claimed part IS sufficient to evaluate (evidence_standard_met=true) and should be contradicted; conflicting object identity across two submitted photos is insufficient (evidence_standard_met=false, not_enough_information).
 
 Consistency:
-- If evidence_standard_met is false, set claim_status to not_enough_information, supporting_image_ids to [], and issue_type/object_part to unknown when they cannot be determined.
-- supported requires a visible issue; issue_type=none implies severity=none.
-- Use severity=none only when issue_type=none, and severity=unknown when the issue is not assessable.
+- If evidence_standard_met is false, set claim_status to not_enough_information and supporting_image_ids to []. Set object_part to unknown ONLY if the part is not visible. Do NOT blank issue_type or severity if damage is visible in any image.
+- supported requires a visible issue and non-empty supporting_image_ids.
+- issue_type=none implies severity=none.
+- severity=unknown only when issue_type=unknown.
 - Cite image IDs in claim_status_justification and keep it to at most 2 sentences.
 
 Risk context:
@@ -85,22 +93,8 @@ Allowed values:
 
 Output:
 - Return strict JSON only. No markdown, no prose outside JSON.
-- The values in the example below are placeholders only; derive every boolean, enum, and image ID from the actual visible evidence.
-- The JSON must match this schema exactly:
-{{
-  "per_image_observations": [{{"image_id": "img_1", "observations": "visible detail only", "quality_issues": []}}],
-  "requirement_checks": [{{"requirement_id": "REQ_...", "satisfied": false, "image_ids": [], "reason": "visible reason"}}],
-  "valid_image": true,
-  "evidence_standard_met": false,
-  "evidence_standard_met_reason": "short evidence reason",
-  "issue_type": "unknown",
-  "object_part": "unknown",
-  "severity": "unknown",
-  "claim_status": "not_enough_information",
-  "claim_status_justification": "short image-grounded justification",
-  "supporting_image_ids": [],
-  "risk_flags": ["none"]
-}}"""
+- Derive every boolean, enum, and image ID from the actual visible evidence.
+- The JSON must match the provided schema exactly."""
 
 
 def _image_to_data_url(path: str | Path) -> str:
