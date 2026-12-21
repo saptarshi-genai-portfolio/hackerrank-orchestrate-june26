@@ -212,7 +212,15 @@ class ReviewResponse(BaseModel):
         description=ISSUE_TYPE_RUBRIC,
     )
     object_part: str = Field(
-        description="Report the relevant part using only this claim_object's allowed values; use 'unknown' if undetermined. Accept loose name matches such as 'bumper' for a visible front bumper.",
+        description=(
+            "The part of the claimed object that this review is about. "
+            "Default to the part named in the claim transcript, even if the image does not show it. "
+            "If the claim is vague (e.g. 'side', 'front', 'corner', 'box'), use the image to pick a specific allowed part. "
+            "If the claim is about part A but the image clearly shows part B of the same object, "
+            "report part A and flag wrong_object_part + claim_mismatch. "
+            "Use 'unknown' ONLY when no usable image shows the claimed object at all (wrong_object) or on identity conflict. "
+            "Do NOT use 'unknown' just because the part is not visible, the angle is wrong, or evidence_standard_met is false."
+        ),
     )
     severity: Severity = Field(
         description="Follow the severity rubric. Use 'none' only when issue_type is 'none'; use 'unknown' when the issue is not assessable.",

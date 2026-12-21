@@ -57,7 +57,7 @@ issue_type rules:
 - issue_type ALWAYS reflects the most severe damage VISIBLE in ANY usable image, regardless of evidence_standard_met, claim_status, or whether the claimed part matches.
 - Use "unknown" ONLY when no usable image shows the claimed object at all (blurry, wrong object, part not visible, cropped, blank). It is NOT a fallback for "claim not verified" or "damage uncertain".
 - Use "none" when the relevant part is clearly visible and undamaged (add damage_not_visible to risk_flags).
-- If visible damage is on a different part than claimed: report the actual object_part and issue_type, set claim_status=contradicted, and add wrong_object_part + claim_mismatch. Do NOT fall back to unknown.
+- If visible damage is on a different part than claimed: report the visible damage as issue_type, KEEP object_part as the claimed part, set claim_status=contradicted, and add wrong_object_part + claim_mismatch. Do NOT fall back to unknown.
 - Choose issue_type strictly from visible damage, ignoring the word the customer claimed.
 - If claim object is car and rear view mirror or side mirror glass is shattered, then mark it as broken_part instead of glass_shatter.
 
@@ -75,7 +75,13 @@ Decision rules (return these final fields directly):
 - valid_image says whether the image set is usable for automated review; evidence_standard_met says whether it is sufficient to evaluate the claim. A clear single-object mismatch (wrong_object without conflicting photos) or a clear undamaged claimed part IS sufficient to evaluate (evidence_standard_met=true) and should be contradicted; conflicting object identity across two submitted photos is insufficient (evidence_standard_met=false, not_enough_information).
 
 Consistency:
-- If evidence_standard_met is false, set claim_status to not_enough_information and supporting_image_ids to []. Set object_part to unknown ONLY if the part is not visible. Do NOT blank issue_type or severity if damage is visible in any image.
+- If evidence_standard_met is false, set claim_status to not_enough_information and supporting_image_ids to []. Do NOT blank issue_type or severity if damage is visible in any image.
+- object_part is the part the claim is about, from the transcript.
+  - Default to the claimed part even if not visible (wrong_angle / damage_not_visible).
+  - Use the image to pick a specific part only when the claim is vague (e.g. 'front', 'side', 'corner', 'box').
+  - Use 'unknown' ONLY when no usable image shows the claimed object at all (wrong_object) or on identity conflict.
+  - If the image shows a different part of the same object, keep the claimed part and add wrong_object_part + claim_mismatch.
+  - Never set object_part=unknown because evidence_standard_met=false or claim_status=not_enough_information.
 - supported requires a visible issue and non-empty supporting_image_ids.
 - issue_type=none implies severity=none.
 - severity=unknown only when issue_type=unknown.
