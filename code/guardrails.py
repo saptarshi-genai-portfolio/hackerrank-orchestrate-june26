@@ -15,6 +15,7 @@ import re
 
 from pydantic import ValidationError
 
+from code.issue_type_rules import refine_issue_type
 from code.record_processor import OUTPUT_COLUMNS
 from code.schemas import (
     ALLOWED_OBJECT_PARTS,
@@ -443,6 +444,32 @@ def apply_guardrails(record) -> dict:
         if not supporting_ids:
             supporting_ids = list(ordered_valid_ids)
         flags.append("claim_mismatch")
+
+    # Pixel-grounded issue_type refinements (never touch the other columns).
+    raw_observations = (
+        [item.model_dump() for item in validated.per_image_observations]
+        if validated is not None
+        else (response.get("per_image_observations") or [])
+    )
+    observations_by_id = {
+        str(item.get("image_id")): str(item.get("observations") or "")
+        for item in raw_observations
+        if isinstance(item, dict) and item.get("image_id") is not None
+    }
+    observations = [
+        observations_by_id.get(str(image.get("image_id")), "")
+        for image in valid_images
+        if isinstance(image, dict)
+    ]
+    issue_type = refine_issue_type(
+        issue_type,
+        observations=observations,
+        n_images=n_images,
+        evidence_met=evidence_met,
+        claim_status=claim_status,
+        risk_flags=flags,
+        severity=severity,
+    )
 
     # Hard invariants: repair the model output and request manual review.
     # Insufficient evidence never blanks visible findings or decision-citing IDs.

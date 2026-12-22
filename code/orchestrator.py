@@ -84,7 +84,7 @@ def review_claim(
         user_history = {field: row.get(field) for field in USER_HISTORY_FIELDS}
 
     if vlm_cache is not None:
-        cached = _lookup_cached_vlm(vlm_cache, record.get("user_id"))
+        cached = _lookup_cached_vlm(vlm_cache, record)
         if cached is None:
             raise KeyError(
                 f"No cached VLM response found for user_id={record.get('user_id')!r}"
