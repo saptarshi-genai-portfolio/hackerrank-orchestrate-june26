@@ -25,7 +25,7 @@ if __package__ in {None, ""}:
 
 import pandas as pd
 
-from code.orchestrator import _lookup_cached_vlm, review_claim
+from code.orchestrator import _lookup_cached_vlm, review_claim, row_cache_key
 from code.paths import CLAIMS_CSV, EVIDENCE_REQUIREMENTS_CSV, USER_HISTORY_CSV
 from code.providers import VLMEmptyResponse
 from code.record_processor import OUTPUT_COLUMNS
@@ -89,11 +89,12 @@ def _cache_path_for(out_path: Path) -> Path:
     return DEBUG_DIR / f"{out_path.stem}_vlm_responses.jsonl"
 
 
-def _append_vlm_cache_row(cache_path: Path, user_id, vlm_response) -> None:
+def _append_vlm_cache_row(cache_path: Path, record, vlm_response) -> None:
     """Append one VLM response row to the JSONL cache and flush immediately."""
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     debug_row = {
-        "user_id": user_id,
+        "user_id": record.get("user_id"),
+        "cache_key": row_cache_key(record),
         "vlm_response": vlm_response,
     }
     with cache_path.open("a", encoding="utf-8", newline="\n") as handle:
@@ -151,6 +152,9 @@ def _load_vlm_cache(cache_path: Path) -> dict:
                     f"Cache row missing 'user_id' at {cache_path}:{line_no}"
                 )
             cache[row["user_id"]] = row.get("vlm_response")
+            key = row.get("cache_key")
+            if isinstance(key, str) and key:
+                cache[key] = row.get("vlm_response")
     return cache
 
 
@@ -272,7 +276,7 @@ def main():
         for idx, record in enumerate(records, start=1):
             user_id = record.get("user_id")
             claim_object = record.get("claim_object")
-            if args.resume and _lookup_cached_vlm(vlm_cache, user_id) is not None:
+            if args.resume and _lookup_cached_vlm(vlm_cache, record) is not None:
                 print(
                     f"[resume] ({idx}/{total}) Skipping cached user_id={user_id!r}"
                 )
@@ -285,8 +289,8 @@ def main():
             result = _review_with_retry(record, evidence_requirements)
             vlm_response = result.get("vlm_response")
             if vlm_response is not None:
-                _append_vlm_cache_row(cache_path, result.get("user_id"), vlm_response)
-                vlm_cache[result.get("user_id")] = vlm_response
+                _append_vlm_cache_row(cache_path, record, vlm_response)
+                vlm_cache[row_cache_key(record)] = vlm_response
                 print(
                     f"[jsonl] ({idx}/{total}) Appended VLM response for "
                     f"user_id={result.get('user_id')!r} to {cache_path}"

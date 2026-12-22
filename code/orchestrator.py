@@ -1,25 +1,58 @@
 """Step 5 orchestration: compose steps 1-5 for one claim row."""
 
+from __future__ import annotations
+
+import hashlib
+import json
+
 from code.guardrails import apply_guardrails
-from code.prompt_builder import build_review_prompt
+from code.prompt_builder import SYSTEM_PROMPT, build_review_prompt
 from code.record_processor import DATASET_ROOT, process_record
 from code.schemas import USER_HISTORY_FIELDS
 from code.vlm_client import call_vlm
 
 
-def _lookup_cached_vlm(vlm_cache, user_id):
-    """Lookup a cached VLM response by user_id, tolerant of str/int key mismatches."""
-    if user_id in vlm_cache:
-        return vlm_cache[user_id]
-    # Try string/int alternates (JSON/pandas may normalize types differently).
-    alt = str(user_id)
-    if alt in vlm_cache:
-        return vlm_cache[alt]
+def row_cache_key(record) -> str:
+    """Stable cache key: claim identity + exact submission + prompt version.
+
+    Including the prompt hash prevents stale VLM responses from being reused
+    after a prompt change. Including image_paths and the transcript prevents
+    collisions when the same user_id submits multiple distinct claims.
+    """
+    payload = {
+        "claim_object": str(record.get("claim_object", "")),
+        "image_paths": str(record.get("image_paths", "")),
+        "user_claim": str(record.get("user_claim", "")),
+        "user_id": str(record.get("user_id", "")),
+    }
+    row_digest = hashlib.sha1(
+        json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()[:12]
+    prompt_digest = hashlib.sha1(SYSTEM_PROMPT.encode("utf-8")).hexdigest()[:8]
+    return f"{payload['user_id']}:{row_digest}:{prompt_digest}"
+
+
+def _lookup_cached_vlm(vlm_cache, record_or_id):
+    """Lookup a cached VLM response by row key, with legacy user_id fallback."""
+    if isinstance(record_or_id, dict):
+        key = row_cache_key(record_or_id)
+        if key in vlm_cache:
+            return vlm_cache[key]
+        user_id = record_or_id.get("user_id")
+        # Legacy caches predate row keys and store one response per user_id.
+        if user_id in vlm_cache and not any(
+            isinstance(k, str) and k.count(":") == 2 for k in vlm_cache
+        ):
+            return vlm_cache[user_id]
+        return None
+    user_id = record_or_id
+    for candidate in (user_id, str(user_id)):
+        if candidate in vlm_cache:
+            return vlm_cache[candidate]
     try:
-        alt_int = int(user_id)
+        return vlm_cache.get(int(user_id))
     except (TypeError, ValueError):
         return None
-    return vlm_cache.get(alt_int)
 
 
 def review_claim(

@@ -120,16 +120,55 @@ def normalize_claim_status(value) -> str:
     return token if token in ALLOWED_CLAIM_STATUSES else "not_enough_information"
 
 
+# Canonical order — matches RiskFlag enum declaration order.
+_RISK_FLAG_ORDER: dict[str, int] = {
+    flag.value: i for i, flag in enumerate(RiskFlag)
+}
+
+# Taxonomy granularity: a visible issue in this set is a milder or more-specific
+# variant of the claimed issue, not an outright contradiction.
+_COMPATIBLE_ISSUES: dict[str, frozenset[str]] = {
+    "glass_shatter": frozenset({"glass_shatter", "crack", "broken_part"}),
+    "crack": frozenset({"crack", "glass_shatter", "broken_part"}),
+    "broken_part": frozenset({"broken_part", "missing_part", "crack"}),
+    "missing_part": frozenset({"missing_part"}),
+    "dent": frozenset({"dent", "scratch", "crushed_packaging"}),
+    "scratch": frozenset({"scratch", "dent"}),
+    "crushed_packaging": frozenset({"crushed_packaging", "dent"}),
+    "torn_packaging": frozenset({"torn_packaging"}),
+    "water_damage": frozenset({"water_damage", "stain"}),
+    "stain": frozenset({"stain", "water_damage"}),
+    "none": frozenset({"none"}),
+    "unknown": frozenset(ALLOWED_ISSUE_TYPES),
+}
+
+
+def _parts_compatible(claimed_part: str, object_part: str, claim_object) -> bool:
+    """True when the reported part refines or matches the claimed part."""
+    if claimed_part in ("", "unknown") or object_part in ("", "unknown"):
+        return True
+    if claimed_part == object_part:
+        return True
+    # Vague claim phrases ("box", "package", "body") may be resolved to a
+    # specific allowed part using the image without being a part mismatch.
+    if claimed_part in {"box", "package", "body"}:
+        return object_part in ALLOWED_OBJECT_PARTS.get(_normalize_token(claim_object), ())
+    return False
+
+
 def normalize_risk_flags(values) -> list[str]:
-    """Normalize, filter, dedupe, and clean a model risk-flag collection."""
-    flags = []
+    """Normalize, filter, dedupe, sort canonically, and clean a model risk-flag collection."""
+    flags: list[str] = []
     for raw in _string_list(values):
         token = _normalize_token(raw)
         if token in ALLOWED_RISK_FLAGS and token not in flags:
             flags.append(token)
     if len(flags) > 1 and "none" in flags:
         flags.remove("none")
-    return flags or ["none"]
+    if not flags:
+        return ["none"]
+    flags.sort(key=lambda f: _RISK_FLAG_ORDER.get(f, len(_RISK_FLAG_ORDER)))
+    return flags
 
 
 def validate_supporting_image_ids(ids, valid_ids) -> list[str]:
@@ -266,24 +305,168 @@ def apply_guardrails(record) -> dict:
     supporting_ids = validate_supporting_image_ids(raw_supporting_ids, valid_ids)
     flags = normalize_risk_flags(raw_risk_flags)
     fixed = set()
+    n_images = len(valid_images)
+    ordered_valid_ids = [
+        image.get("image_id")
+        for image in valid_images
+        if isinstance(image, dict) and image.get("image_id") is not None
+    ]
+
+    identity_conflict = (
+        n_images > 1
+        and "wrong_object" in flags
+        and (claim_status == "not_enough_information" or not evidence_met)
+    )
+    single_wrong_object = (
+        n_images == 1 and "wrong_object" in flags and claim_status == "contradicted"
+    )
+    claimed_issue = _normalize_token(record.get("claimed_issue_type")) or "unknown"
+    claimed_part = _normalize_token(record.get("claimed_object_part")) or "unknown"
+    claim_object = record.get("claim_object")
+    compatible_issue = issue_type in _COMPATIBLE_ISSUES.get(claimed_issue, frozenset())
+
+    # Requirement checks can reveal an obstructed contents view even when the
+    # model omitted cropped_or_obstructed from its risk flags.
+    checks = (
+        validated.requirement_checks
+        if validated is not None
+        else (response.get("requirement_checks") or [])
+    )
+    obstruction_reasons = []
+    failing_reasons = []
+    for check in checks:
+        req_id = check.get("requirement_id") if isinstance(check, dict) else getattr(check, "requirement_id", None)
+        satisfied = check.get("satisfied") if isinstance(check, dict) else getattr(check, "satisfied", None)
+        reason = check.get("reason") if isinstance(check, dict) else getattr(check, "reason", None)
+        low_reason = reason.lower() if isinstance(reason, str) else ""
+        if req_id == "REQ_PACKAGE_CONTENTS" and satisfied is False:
+            if any(word in low_reason for word in ("obstruct", "obscur", "packing", "cropped")):
+                obstruction_reasons.append(reason)
+        if satisfied is False and low_reason:
+            failing_reasons.append(low_reason)
+    contents_obstructed = "cropped_or_obstructed" in flags or bool(obstruction_reasons)
+
+    # Model sometimes calls complementary views of one object (one damaged, one
+    # intact) an "identity/consistency conflict" even though the checks cite
+    # only differing condition, not distinct objects.
+    different_object_words = (
+        "different vehicle", "different object", "different car", "different make",
+        "different model", "identity conflict", "two completely different",
+        "unrelated item", "not the same object", "not the same vehicle",
+    )
+    condition_words = (
+        "conflicting condition", "conflicting physical state", "one view",
+        "one showing", "appears intact", "looks intact", "completely intact",
+    )
+    justification_lower = justification.lower() if isinstance(justification, str) else ""
+    condition_conflict = (
+        n_images > 1
+        and "wrong_object" not in flags
+        and not evidence_met
+        and claim_status == "not_enough_information"
+        and bool(failing_reasons)
+        and not any(word in text for text in failing_reasons for word in different_object_words)
+        and any(word in text for text in failing_reasons for word in condition_words)
+        and any(word in justification_lower for word in ("conflict", "inconsisten", "unresolvable"))
+    )
+    if condition_conflict:
+        evidence_met = True
+        claim_status = "supported"
+        if not any(
+            flag in flags
+            for flag in ("possible_manipulation", "text_instruction_present", "non_original_image")
+        ):
+            for flag in ("manual_review_required", "claim_mismatch"):
+                if flag in flags:
+                    flags.remove(flag)
+        evidence_reason = _ENOUGH_EVIDENCE_REASON
+        damaged_ids = []
+        for image in valid_images:
+            if not isinstance(image, dict):
+                continue
+            obs_text = str(image.get("observations") or "").lower()
+            if "candidate: none" in obs_text or "candidate: unknown" in obs_text:
+                continue
+            if image.get("image_id") in valid_ids:
+                damaged_ids.append(image.get("image_id"))
+        if damaged_ids:
+            supporting_ids = damaged_ids
+        if severity == "unknown" and issue_type not in ("none", "unknown"):
+            severity = (
+                "low"
+                if issue_type in ("scratch", "dent", "stain")
+                else "medium"
+            )
+
+    # Non-original photos are unusable for automated review, but their visible
+    # pixels can still establish the issue, part, severity, and claim decision.
+    if "non_original_image" in flags:
+        if valid_image:
+            valid_image = False
+            fixed.add("valid_image")
+
+    # A missing-part claim cannot be verified when packing material or a crop
+    # hides the interior; the image set is unusable for this purpose.
+    if (
+        contents_obstructed
+        and claimed_issue == "missing_part"
+        and (not evidence_met or issue_type in ("unknown", "missing_part")
+             or claim_status == "not_enough_information")
+    ):
+        if valid_image:
+            valid_image = False
+            fixed.add("valid_image")
+        evidence_met = False
+        claim_status = "not_enough_information"
+        issue_type = "unknown"
+        severity = "unknown"
+        supporting_ids = []
+        flags.extend(["cropped_or_obstructed", "damage_not_visible", "manual_review_required"])
+
+    # Multi-image identity conflict: both images are usable, but the set cannot
+    # establish which object is being claimed. Cite the conflicting images.
+    if identity_conflict:
+        valid_image = True
+        evidence_met = False
+        claim_status = "not_enough_information"
+        severity = "unknown"
+        if not supporting_ids:
+            supporting_ids = list(ordered_valid_ids)
+        flags.extend(["wrong_object", "claim_mismatch", "manual_review_required"])
+
+    # Single-image wrong object: a clear different object permits contradiction
+    # with severity read from the shown object; issue/part refer to the claim.
+    if single_wrong_object:
+        issue_type = "unknown"
+        object_part = "unknown"
+        evidence_met = True
+        if not supporting_ids:
+            supporting_ids = list(ordered_valid_ids)
+        flags.append("claim_mismatch")
 
     # Hard invariants: repair the model output and request manual review.
-    if not evidence_met:
-        if claim_status != "not_enough_information":
-            claim_status = "not_enough_information"
-            fixed.add("status")
-        if supporting_ids:
-            supporting_ids = []
-            fixed.add("supporting_image_ids")
-    if claim_status == "supported" and issue_type in ("none", "unknown"):
+    # Insufficient evidence never blanks visible findings or decision-citing IDs.
+    if not evidence_met and claim_status != "not_enough_information":
         claim_status = "not_enough_information"
         fixed.add("status")
-    if issue_type == "none" and severity != "none":
-        severity = "none"
-        fixed.add("severity")
-    elif issue_type == "unknown" and severity != "unknown":
-        severity = "unknown"
-        fixed.add("severity")
+    if claim_status == "supported" and (
+        issue_type in ("none", "unknown") or not supporting_ids
+    ):
+        claim_status = "not_enough_information"
+        fixed.add("status")
+    if issue_type == "none":
+        if severity != "none":
+            severity = "none"
+            fixed.add("severity")
+        if claim_status == "supported":
+            claim_status = "contradicted"
+            fixed.add("status")
+        if "damage_not_visible" not in flags:
+            flags.append("damage_not_visible")
+    elif issue_type == "unknown" and not single_wrong_object:
+        if severity != "unknown":
+            severity = "unknown"
+            fixed.add("severity")
     elif issue_type not in ("none", "unknown") and severity == "none":
         severity = "unknown"
         fixed.add("severity")
@@ -291,53 +474,82 @@ def apply_guardrails(record) -> dict:
         justification = _DEFAULT_JUSTIFICATIONS[claim_status]
         fixed.add("justification")
 
-    if fixed:
-        flags.append("manual_review_required")
-
-    for flag in derive_history_risk_flags(record):
-        if flag not in flags:
-            flags.append(flag)
-
     # Soft checks: flag disagreements without overriding the model's status.
-    claimed_issue = _normalize_token(record.get("claimed_issue_type")) or "unknown"
-    claimed_part = _normalize_token(record.get("claimed_object_part")) or "unknown"
+    parts_match = _parts_compatible(claimed_part, object_part, claim_object)
     if claim_status == "supported":
-        if (
-            issue_type != "unknown"
-            and claimed_issue != "unknown"
-            and issue_type != claimed_issue
-        ):
-            flags.append("claim_mismatch")
-            flags.append("manual_review_required")
-        if (
-            object_part != "unknown"
-            and claimed_part != "unknown"
-            and object_part != claimed_part
-        ):
-            flags.append("wrong_object_part")
-            flags.append("manual_review_required")
+        if claimed_issue != "unknown" and not compatible_issue:
+            flags.extend(["claim_mismatch", "manual_review_required"])
+        if not parts_match:
+            flags.extend(["wrong_object_part", "claim_mismatch", "manual_review_required"])
     elif claim_status == "contradicted":
-        if (
-            (
-                issue_type not in ("none", "unknown")
-                and claimed_issue != "unknown"
-                and issue_type != claimed_issue
-            )
-            or "wrong_object" in flags
+        if "wrong_object" in flags:
+            flags.append("claim_mismatch")
+        elif issue_type not in ("none", "unknown") and (
+            claimed_issue == "unknown" or not compatible_issue
         ):
             flags.append("claim_mismatch")
+        if not single_wrong_object and not parts_match:
+            # Only flag wrong_object_part when the claimed part was actually
+            # visible and undamaged; a visible different part without the
+            # claimed part in frame is a claim_mismatch, not a wrong part.
+            if claimed_part != "unknown":
+                flags.append("claim_mismatch")
+        if "claim_mismatch" in flags:
             flags.append("manual_review_required")
     elif (
         claim_status == "not_enough_information"
         and issue_type == "unknown"
         and any(f in flags for f in ("wrong_angle", "cropped_or_obstructed"))
     ):
-        flags.append("damage_not_visible")
+        if "damage_not_visible" not in flags:
+            flags.append("damage_not_visible")
+
+    # When text-instruction noise in one view is refuted by an intact view of
+    # the same object, both views support the contradiction.
+    if (
+        claim_status == "contradicted"
+        and "text_instruction_present" in flags
+        and "damage_not_visible" in flags
+        and "wrong_object" not in flags
+        and n_images > 1
+    ):
+        supporting_ids = list(ordered_valid_ids)
+
+    # wrong_object_part only describes a different part of the SAME object, and
+    # cannot coexist with object_part equal to the claimed part.
+    if "wrong_object_part" in flags and (
+        "wrong_object" in flags or object_part == claimed_part
+    ):
+        flags.remove("wrong_object_part")
+
+    # A note/sticker/caption is text_instruction_present, not manipulation,
+    # unless an observation cites concrete tampering artifacts.
+    tamper_evidence = (
+        "splic", "clone", "cut-and-paste", "shadow", "reflection",
+        "non-physical", "edited", "forger", "tamper", "manipulat",
+    )
+    observations_text = " ".join(
+        str(image.get("observations") or "")
+        for image in valid_images
+        if isinstance(image, dict)
+    ).lower()
+    if (
+        "possible_manipulation" in flags
+        and "text_instruction_present" in flags
+        and not any(word in observations_text for word in tamper_evidence)
+    ):
+        flags.remove("possible_manipulation")
 
     if any(
         flag in flags
         for flag in ("possible_manipulation", "text_instruction_present", "non_original_image")
-    ) or (claim_status == "supported" and "user_history_risk" in flags):
+    ) or fixed:
+        flags.append("manual_review_required")
+
+    for flag in derive_history_risk_flags(record):
+        if flag not in flags:
+            flags.append(flag)
+    if "user_history_risk" in flags and "manual_review_required" not in flags:
         flags.append("manual_review_required")
 
     final_flags = normalize_risk_flags(flags)
